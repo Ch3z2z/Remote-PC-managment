@@ -26,7 +26,10 @@
             {% if role == 'admin' %}
             <a href="/admin" class="nav-item {% if active=='admin' %}active{% endif %}">Admin</a>
             {% endif %}
-            <a href="/logout" class="nav-item nav-logout">Logout</a>
+            <form method="POST" action="/logout" class="nav-logout">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="nav-item nav-item-button">Logout</button>
+            </form>
         </div>
     </nav>
 

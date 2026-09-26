@@ -18,6 +18,7 @@ class TestConfig(Config):
     RATELIMIT_ENABLED = False
     SECRET_KEY = "test-secret"
     JWT_SECRET_KEY = "test-jwt-secret"
+    WTF_CSRF_ENABLED = False
 
 
 def hash_password(password: str) -> str:

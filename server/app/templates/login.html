@@ -16,6 +16,7 @@
     {% endif %}
 
     <form method="POST">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <label>Username</label>
         <input type="text" name="username" autofocus autocomplete="username"
                value="{{ request.form.get('username', '') }}">

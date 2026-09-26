@@ -89,6 +89,14 @@ body {
     content: "";
 }
 .nav-logout { margin-top: auto; }
+.nav-item-button {
+    width: 100%;
+    border: 0;
+    background: none;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
 .main { width: calc(100vw - 236px); min-width: 0; padding: 28px 32px 40px; }
 
 .page-header {

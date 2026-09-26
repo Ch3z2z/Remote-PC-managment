@@ -6,12 +6,14 @@ from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from flask_sock import Sock
 from flask_sqlalchemy import SQLAlchemy
+from flask_wtf.csrf import CSRFProtect
 
 
 db = SQLAlchemy()
 jwt = JWTManager()
 limiter = Limiter(key_func=get_remote_address)
 sock = Sock()
+csrf = CSRFProtect()
 
 
 def create_app(config_class="app.config.Config"):
@@ -24,6 +26,7 @@ def create_app(config_class="app.config.Config"):
     jwt.init_app(app)
     limiter.init_app(app)
     sock.init_app(app)
+    csrf.init_app(app)
     app.extensions.setdefault("sock", sock)
 
     logging.basicConfig(
@@ -45,6 +48,13 @@ def create_app(config_class="app.config.Config"):
     app.register_blueprint(admin_bp, url_prefix="/api/v1/admin")
     app.register_blueprint(auth_bp, url_prefix="/api/v1/auth")
     app.register_blueprint(views_bp)
+
+    # JSON API authenticates via "Authorization: Bearer" / X-Agent-* headers,
+    # which browsers never attach automatically, so it is not exposed to CSRF.
+    # Cookie-based HTML views (login/logout forms) remain CSRF-protected.
+    for bp in (agents_bp, commands_bp, files_bp, admin_bp, auth_bp):
+        csrf.exempt(bp)
+
     register_ws(app)
 
     return app

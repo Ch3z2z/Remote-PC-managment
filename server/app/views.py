@@ -61,7 +61,7 @@ def login():
     return render_template("login.html", error=error)
 
 
-@views_bp.route("/logout")
+@views_bp.route("/logout", methods=["POST"])
 def logout():
     session.clear()
     return redirect(url_for("views.login"))
