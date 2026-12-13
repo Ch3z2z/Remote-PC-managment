@@ -9,7 +9,7 @@ import (
 
 func TestSectionURLsServeTheDashboard(t *testing.T) {
 	handler := Handler()
-	for _, path := range []string{"/", "/agents", "/groups", "/jobs", "/templates", "/alerts", "/users", "/audit", "/applications", "/files", "/maintenance"} {
+	for _, path := range []string{"/", "/agents", "/groups", "/jobs", "/templates", "/alerts", "/users", "/audit", "/applications", "/files"} {
 		t.Run(path, func(t *testing.T) {
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
@@ -31,5 +31,13 @@ func TestSectionURLCanonicalization(t *testing.T) {
 	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/v1/missing", nil))
 	if response.Code != http.StatusNotFound {
 		t.Fatalf("unhandled API path returned HTTP %d", response.Code)
+	}
+}
+
+func TestRemovedMaintenanceURL(t *testing.T) {
+	response := httptest.NewRecorder()
+	Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/maintenance", nil))
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("removed maintenance URL returned %d", response.Code)
 	}
 }

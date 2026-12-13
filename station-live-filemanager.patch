@@ -1,0 +1,1183 @@
+diff --git a/server/README.md b/server/README.md
+index 7b68393..8613353 100644
+--- a/server/README.md
++++ b/server/README.md
+@@ -99,7 +99,7 @@ $env:RMM_ENROLLMENT = Read-Host 'One-time enrollment token'
+ 
+ Сборка Docker-образа компилирует агенты Windows x64 и Linux x64 вместе с сервером. Для публичного HTTPS через Nginx доступен [режим mTLS для агентов](docs/AGENT-MTLS.md).
+ 
+-Агент раз в 30 сек. отправляет телеметрию, раз в 10 сек. проверяет очередь и исполняет **только** три встроенные read-only операции: `health_check`, `collect_telemetry`, `inventory_summary`. Linux инвентаризирует dpkg/rpm/apk, Windows — доступные HKLM uninstall DisplayName; список ограничен размером и не охватывает все portable/UWP/user-local приложения. Диски: корневой раздел Linux / системный диск Windows, не все физические тома. Агент Go v2 использует постоянное WebSocket-соединение (`WSS`, `/ws/agent`) для телеметрии, получения заданий и отправки их состояний/результатов. Регистрация и продление клиентского сертификата остаются на HTTPS REST. Задания по-прежнему запрашиваются каждые 10 сек. (polling поверх WSS, не server push); при обрыве агент повторно подключается при следующем запросе. Запрос получения задания автоматически не повторяется: потерянная выдача обрабатывается существующим сроком lease. REST-маршруты агента сохранены для совместимости. Исходный Rust-агент не переписан и не проверен с новой регистрацией и v2 leases. Для существующих станций требуется адаптация или контролируемая повторная регистрация. Произвольные shell/PowerShell команды, передача файлов, видеопоток и скрытые действия не реализованы.
++Агент раз в 30 сек. отправляет телеметрию, раз в 10 сек. проверяет очередь и исполняет **только** три встроенные read-only операции: `health_check`, `collect_telemetry`, `inventory_summary`. Linux инвентаризирует dpkg/rpm/apk, Windows — доступные HKLM uninstall DisplayName; список ограничен размером и не охватывает все portable/UWP/user-local приложения. Диски: корневой раздел Linux / системный диск Windows, не все физические тома. Агент Go v2 использует постоянное WebSocket-соединение (`WSS`, `/ws/agent`) для телеметрии, получения заданий и отправки их состояний/результатов. Регистрация и продление клиентского сертификата остаются на HTTPS REST. Задания по-прежнему запрашиваются каждые 10 сек. (polling поверх WSS, не server push); при обрыве агент повторно подключается при следующем запросе. Запрос получения задания автоматически не повторяется: потерянная выдача обрабатывается существующим сроком lease. REST-маршруты агента сохранены для совместимости. Исходный Rust-агент не переписан и не проверен с новой регистрацией и v2 leases. Для существующих станций требуется адаптация или контролируемая повторная регистрация. Произвольные shell/PowerShell команды, видеопоток и скрытые действия не реализованы. При явном локальном разрешении StationShare поддерживается живой просмотр метаданных и приём небольших текстовых файлов; произвольного доступа к дискам нет.
+ 
+ ### Подписанные релизы агента
+ 
+@@ -178,4 +178,4 @@ CI в [корне репозитория](../.github/workflows/ci.yml) выпо
+ 
+ ## Локальные инструменты сопровождения
+ 
+-Разделы администратора «Программы», «Файлы» и отдельная интерактивная утилита описаны в [LOCAL-MAINTENANCE.md](docs/LOCAL-MAINTENANCE.md). Сетевой агент остаётся диагностическим.
++Разделы администратора «Программы», «Файлы» и отдельная интерактивная утилита описаны в [LOCAL-MAINTENANCE.md](docs/LOCAL-MAINTENANCE.md). Снимки JSON больше не импортируются: агент предоставляет актуальный список выделенного каталога и, при отдельном локальном разрешении, принимает небольшие текстовые файлы.
+diff --git a/server/cmd/agent/main.go b/server/cmd/agent/main.go
+index 3bcb755..dfd70ed 100644
+--- a/server/cmd/agent/main.go
++++ b/server/cmd/agent/main.go
+@@ -1,4 +1,4 @@
+-// Station diagnostic agent: explicit enrollment, fixed read-only operations, no shell or file transfer endpoint.
++// Station agent: explicit enrollment, fixed diagnostics, opt-in shared directory; no remote shell.
+ package main
+ 
+ import (
+@@ -16,6 +16,7 @@ import (
+ 	"os/signal"
+ 	"path/filepath"
+ 	"rmm.local/server/internal/diagnostics"
++	"rmm.local/server/internal/share"
+ 	"runtime"
+ 	"sync"
+ 	"sync/atomic"
+@@ -256,6 +257,22 @@ func run(ctx context.Context) error {
+ 			}
+ 		}
+ 	}()
++	var shareTick <-chan time.Time
++	var localShare *share.Local
++	if os.Getenv("RMM_SHARE_FILES") == "1" {
++		home, err := os.UserHomeDir()
++		if err == nil {
++			localShare, err = share.OpenLocal(filepath.Join(home, "StationShare"), os.Getenv("RMM_SHARE_UPLOAD") == "1")
++		}
++		if err != nil {
++			log.Print("StationShare недоступна; проверьте локальную папку и разрешения")
++		} else {
++			ticker := time.NewTicker(3 * time.Second)
++			defer ticker.Stop()
++			shareTick = ticker.C
++			log.Print("StationShare разрешена локально; загрузка .txt: ", os.Getenv("RMM_SHARE_UPLOAD") == "1")
++		}
++	}
+ 	jobs := time.NewTicker(10 * time.Second)
+ 	defer jobs.Stop()
+ 	defer wg.Wait()
+@@ -263,6 +280,10 @@ func run(ctx context.Context) error {
+ 		select {
+ 		case <-ctx.Done():
+ 			return nil
++		case <-shareTick:
++			if err := c.sharePoll(ctx, localShare); err != nil && ctx.Err() == nil {
++				log.Print("StationShare: ", err)
++			}
+ 		case <-jobs.C:
+ 			if err := c.job(ctx); err != nil && ctx.Err() == nil {
+ 				log.Print(err)
+diff --git a/server/cmd/agent/share.go b/server/cmd/agent/share.go
+new file mode 100644
+index 0000000..8cf8444
+--- /dev/null
++++ b/server/cmd/agent/share.go
+@@ -0,0 +1,18 @@
++package main
++
++import (
++	"context"
++	"rmm.local/server/internal/share"
++)
++
++func (c *client) sharePoll(ctx context.Context, local *share.Local) error {
++	if local == nil {
++		return nil
++	}
++	var request *share.Request
++	if e := c.wsCall(ctx, "share_claim", struct{}{}, &request); e != nil || request == nil {
++		return e
++	}
++	result := local.Execute(*request)
++	return c.wsCall(ctx, "share_result", result, nil)
++}
+diff --git a/server/docs/LOCAL-MAINTENANCE.md b/server/docs/LOCAL-MAINTENANCE.md
+index a405b80..c1dba56 100644
+--- a/server/docs/LOCAL-MAINTENANCE.md
++++ b/server/docs/LOCAL-MAINTENANCE.md
+@@ -1,13 +1,13 @@
+ # Локальные инструменты сопровождения и панель администратора
+ 
+-Дополнение к Station v2 с WebSocket. Новые разделы «Файлы» и «Программы» доступны администратору. Не добавлены удалённые задания на выполнение произвольного кода, установка EXE, удалённое чтение содержимого файлов или API управления процессами. Схема PostgreSQL, Redis, mTLS и сетевой протокол не меняются.
++Дополнение к Station v2 с WebSocket. Новые разделы «Файлы» и «Программы» доступны администратору. Не добавлены удалённые задания на выполнение произвольного кода, установка EXE, удалённое чтение содержимого файлов или API управления процессами. Схема PostgreSQL, Redis и mTLS не меняются; добавлены два фиксированных типа запросов в существующем WSS v2.
+ 
+ ## Сборка
+ 
+ В каталоге `server`:
+ 
+ ```powershell
+-go test ./internal/localtools ./cmd/station-local ./internal/webui
++go test ./internal/localtools ./cmd/station-local ./internal/webui ./internal/share
+ node scripts/maintenance-data.test.cjs
+ go build -o station-local.exe ./cmd/station-local
+ ```
+@@ -16,13 +16,25 @@ go build -o station-local.exe ./cmd/station-local
+ 
+ ## Файлы
+ 
+-Панель показывает метаданные двух независимо выбранных деревьев. Чтобы получить снимок со станции, оператор на ней выбирает конкретный каталог:
++Две панели получают метаданные непосредственно от агента. Импорт JSON в веб-интерфейсе удалён. Группа фильтрует список станций; каждая панель показывает одну выбранную станцию. Корень панели — только локально разрешённый каталог `StationShare` в домашнем каталоге пользователя, не корень диска.
++
++На Windows полностью завершите старый агент через трей. Создайте выделенный каталог и запустите обновлённый агент из того же PowerShell (путь к exe замените на фактический):
+ 
+ ```powershell
+-.\station-local.exe snapshot -root 'C:\Users\Public\Documents' -label 'Station-01 / Public' -out station01.json
++New-Item -ItemType Directory -Force "$env:USERPROFILE\StationShare"
++$env:RMM_SHARE_FILES = '1'
++# Только если пользователь разрешает приём текстовых файлов:
++$env:RMM_SHARE_UPLOAD = '1'
++.\station-agent.exe
+ ```
+ 
+-Ввести `YES` после проверки выбранного каталога. Утилита не читает содержимое файлов, ограничена 5000 записями и 4 МиБ JSON; пропускает символические ссылки и reparse points, а также имена, начинающиеся с точки. Не выбирайте каталоги с чувствительными именами: метаданные тоже могут содержать персональные сведения. Корень диска отклоняется. Перед передачей снимок необходимо просмотреть. Импортируйте JSON вручную в левую или правую панель; на сервер JSON не отправляется. Выберите группу и станцию перед импортом; снимок привязывается к выбранной станции только в текущей вкладке. Для локального просмотра и копирования выберите папку через File System Access API в Chromium. Перетащите файлы в область активной локальной панели и подтвердите копирование. Перезапись уже существующих файлов отклоняется при проверке, но параллельное внешнее изменение каталога не контролируется; при ошибке возможен частичный результат. Для открытия локального файла сохраните его и откройте штатными средствами ОС. Удалённая отправка и исполнение не предусмотрены. Сравнение визуальное, не автоматическая синхронизация. Импортированные данные не сохраняются после выхода или обновления вкладки. Снимок не является подтверждением состояния станции в реальном времени.
++На Linux аналогично: `mkdir -m 700 -p "$HOME/StationShare"`, затем `RMM_SHARE_FILES=1 ./station-agent`. Для приёма текста дополнительно задайте `RMM_SHARE_UPLOAD=1`.
++
++Не помещайте в StationShare секреты, личные данные, каталоги приложений или файлы, автоматически обрабатываемые сторонними программами. Папка и её родительские каталоги должны контролироваться доверенным локальным пользователем; не предоставляйте посторонним возможность изменять дерево параллельно с агентом. Проверка ссылок/reparse points не является полной защитой от состязательной подмены путей другими локальными процессами. Для отключения завершите агент, уберите переменные и запустите заново. По умолчанию оба разрешения выключены. Агент не создаёт папку без явного действия пользователя.
++
++В панели «Файлы» выберите группу, затем станцию; при входе в папку и нажатии «Обновить папку» происходит новый запрос. При отдельном разрешении загрузки можно перетащить до пяти обычных файлов `.txt` в UTF-8 по 32 КиБ каждый в открытую разрешённую папку (или выбрать файлы кнопкой). Не перезаписываются существующие файлы. Большие и исполняемые файлы, скачивание содержимого, удаление и запуск не реализованы. Обозреватель показывает до 200 записей в папке, без рекурсии; символические ссылки, специальные файлы и скрытые имена пропускаются. Если подтверждение записи потеряно, обновите каталог, прежде чем повторять загрузку; при ошибке записи возможен неполный новый файл. Отдельная локальная утилита `snapshot` остаётся доступной для офлайн-аудита, но панели её результат больше не импортируют.
++
++Протокол: REST HTTPS от браузера (только admin, существующие CSRF, JWT и аудит), далее `share_claim` и `share_result` по существующему аутентифицированному WSS. Агент опрашивает временный запрос раз в 3 секунды при локальном разрешении. Это polling поверх WSS, не server push. Запрос живёт до 12 секунд, выдаётся только выбранному агенту, одновременно не более одного запроса на станцию (64 на сервер). После обрыва запрос не переотправляется автоматически. В PostgreSQL остаётся аудит запроса/подтверждения, содержимое файлов не записывается в БД/Redis. Для нескольких backend-реплик понадобился бы общий брокер; текущий вариант предназначен для одного экземпляра сервера.
+ 
+ ## Программы
+ 
+diff --git a/server/internal/httpapi/api.go b/server/internal/httpapi/api.go
+index 6715da0..c4c8088 100644
+--- a/server/internal/httpapi/api.go
++++ b/server/internal/httpapi/api.go
+@@ -20,6 +20,7 @@ import (
+ 	"rmm.local/server/internal/groups"
+ 	"rmm.local/server/internal/jobs"
+ 	"rmm.local/server/internal/platform"
++	"rmm.local/server/internal/share"
+ 	"rmm.local/server/internal/telemetry"
+ 	"rmm.local/server/internal/webui"
+ 	"strconv"
+@@ -39,6 +40,7 @@ type API struct {
+ 	Config        config.Config
+ 	AgentCA       *agentpki.Authority
+ 	AgentBinaries string
++	Share         *share.Broker
+ }
+ type handler func(http.ResponseWriter, *http.Request, *auth.Claims)
+ 
+@@ -186,6 +188,9 @@ func (a API) agent(h func(http.ResponseWriter, *http.Request, string, int)) http
+ 	}
+ }
+ func (a API) Routes() http.Handler {
++	if a.Share == nil {
++		a.Share = share.NewBroker()
++	}
+ 	m := http.NewServeMux()
+ 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
+ 	m.HandleFunc("GET /readyz", platform.Ready(a.Auth.DB, a.Redis))
+@@ -300,6 +305,7 @@ func (a API) Routes() http.Handler {
+ 	m.HandleFunc("GET /api/v1/events", a.user("viewer", a.sse))
+ 	m.HandleFunc("GET /ws/agent", a.ws)
+ 	a.extraRoutes(m)
++	a.shareRoutes(m)
+ 	m.Handle("GET /", webui.Handler())
+ 	return a.security(a.instrument(m))
+ }
+diff --git a/server/internal/httpapi/server_socket.go b/server/internal/httpapi/server_socket.go
+index 8b4055a..2996168 100644
+--- a/server/internal/httpapi/server_socket.go
++++ b/server/internal/httpapi/server_socket.go
+@@ -8,6 +8,7 @@ import (
+ 
+ 	"rmm.local/server/internal/jobs"
+ 	"rmm.local/server/internal/platform"
++	"rmm.local/server/internal/share"
+ )
+ 
+ type socketReply struct {
+@@ -17,7 +18,7 @@ type socketReply struct {
+ 	Error string `json:"error,omitempty"`
+ }
+ 
+-// Only fixed v2 diagnostics use this transport. The authenticated ID is
++// Fixed v2 diagnostics and the opt-in shared directory use this transport. The authenticated ID is
+ // supplied by the existing WS session, never by the message payload.
+ func (a API) wsV2(ctx context.Context, id string, raw json.RawMessage) socketReply {
+ 	reply := socketReply{Type: "v2_response"}
+@@ -60,6 +61,22 @@ func (a API) wsV2(ctx context.Context, id string, raw json.RawMessage) socketRep
+ 			break
+ 		}
+ 		err = a.Jobs.Update(ctx, id, update.Target, update.Lease, update.State, update.Result)
++	case "share_claim":
++		var empty map[string]json.RawMessage
++		if a.Share == nil || json.Unmarshal(request.Data, &empty) != nil || empty == nil || len(empty) != 0 {
++			err = platform.ErrInvalid
++			break
++		}
++		reply.Data = a.Share.Claim(id)
++	case "share_result":
++		var x share.Result
++		if a.Share == nil || json.Unmarshal(request.Data, &x) != nil {
++			err = platform.ErrInvalid
++			break
++		}
++		if a.Share.Complete(id, x) != nil {
++			err = platform.ErrInvalid
++		}
+ 	default:
+ 		err = platform.ErrInvalid
+ 	}
+diff --git a/server/internal/httpapi/share.go b/server/internal/httpapi/share.go
+new file mode 100644
+index 0000000..8a779d1
+--- /dev/null
++++ b/server/internal/httpapi/share.go
+@@ -0,0 +1,76 @@
++package httpapi
++
++import (
++	"errors"
++	"net/http"
++	"rmm.local/server/internal/auth"
++	"rmm.local/server/internal/share"
++)
++
++func (a API) shareRoutes(m *http.ServeMux) {
++	for _, op := range []string{"list", "upload"} {
++		m.HandleFunc("POST /api/v1/agents/{id}/share/"+op, a.user("admin", func(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
++			var input struct {
++				Path string `json:"path"`
++				Name string `json:"name"`
++				Text string `json:"text"`
++			}
++			if !decode(w, r, &input) {
++				return
++			}
++			q := share.Request{Op: op, Path: input.Path, Name: input.Name, Text: input.Text}
++			if q.Validate() != nil {
++				write(w, 400, map[string]string{"error": "Недопустимый путь или файл; поддерживаются только текстовые .txt до 32 КиБ"})
++				return
++			}
++			ctx := r.Context()
++			id := r.PathValue("id")
++			agent, e := a.Agents.Get(ctx, id)
++			if e != nil {
++				fail(w, e)
++				return
++			}
++			if agent.Version < 2 || agent.Status != "online" {
++				write(w, 409, map[string]string{"error": "Станция недоступна или требует обновления агента"})
++				return
++			}
++			// Record the authorized request before exposing it to the agent. Do not log contents.
++			target := id + "/" + q.Path
++			if op == "upload" {
++				target += "/" + q.Name
++			}
++			if _, e = a.Auth.DB.Exec(ctx, `INSERT INTO audit_log(actor,action,target) VALUES($1,$2,$3)`, c.Subject, "share."+op+".requested", target); e != nil {
++				fail(w, e)
++				return
++			}
++			v, e := a.Share.Submit(ctx, id, q)
++			if errors.Is(e, share.ErrBusy) {
++				write(w, 409, map[string]string{"error": "Станция уже обрабатывает запрос; повторите позже"})
++				return
++			}
++			if errors.Is(e, share.ErrExpired) {
++				write(w, 504, map[string]string{"error": "Нет ответа станции. Проверьте локальное разрешение StationShare; перед повторной загрузкой обновите список файлов."})
++				return
++			}
++			if e != nil {
++				fail(w, e)
++				return
++			}
++			if v.Error != "" {
++				msg := map[string]string{"disabled": "Локальная загрузка отключена", "unavailable": "Каталог недоступен", "exists": "Файл уже существует", "expired": "Время запроса истекло", "invalid": "Недопустимый запрос"}[v.Error]
++				write(w, 409, map[string]string{"error": msg})
++				return
++			}
++			if _, e = a.Auth.DB.Exec(ctx, `INSERT INTO audit_log(actor,action,target) VALUES($1,$2,$3)`, c.Subject, "share."+op+".completed", target); e != nil {
++				fail(w, e)
++				return
++			}
++			if v.Entries == nil {
++				v.Entries = []share.Entry{}
++			}
++			// The server-generated request ID is not a browser capability.
++			v.ID = ""
++			write(w, 200, v)
++		}))
++	}
++}
+diff --git a/server/internal/share/broker.go b/server/internal/share/broker.go
+new file mode 100644
+index 0000000..a654a12
+--- /dev/null
++++ b/server/internal/share/broker.go
+@@ -0,0 +1,87 @@
++package share
++
++import (
++	"context"
++	"crypto/rand"
++	"encoding/hex"
++	"sync"
++	"time"
++)
++
++type pending struct {
++	request Request
++	claimed bool
++	done    chan Result
++}
++
++// Broker holds only short-lived, per-agent requests. Nothing is persisted or
++// broadcast; a request is delivered once, only to the authenticated station.
++type Broker struct {
++	mu       sync.Mutex
++	requests map[string]*pending
++}
++
++func NewBroker() *Broker { return &Broker{requests: make(map[string]*pending)} }
++func (b *Broker) Submit(ctx context.Context, agent string, q Request) (Result, error) {
++	if agent == "" || q.Validate() != nil {
++		return Result{}, ErrInvalid
++	}
++	ctx, cancel := context.WithTimeout(ctx, RequestTimeout)
++	defer cancel()
++	if ctx.Err() != nil {
++		return Result{}, ErrExpired
++	}
++	token := make([]byte, 16)
++	if _, err := rand.Read(token); err != nil {
++		return Result{}, err
++	}
++	q.ID = hex.EncodeToString(token)
++	q.Expires, _ = ctx.Deadline()
++	p := &pending{request: q, done: make(chan Result, 1)}
++	b.mu.Lock()
++	if len(b.requests) >= MaxPending || b.requests[agent] != nil {
++		b.mu.Unlock()
++		return Result{}, ErrBusy
++	}
++	b.requests[agent] = p
++	b.mu.Unlock()
++	defer func() {
++		b.mu.Lock()
++		if b.requests[agent] == p {
++			delete(b.requests, agent)
++		}
++		b.mu.Unlock()
++	}()
++	select {
++	case r := <-p.done:
++		return r, nil
++	case <-ctx.Done():
++		return Result{}, ErrExpired
++	}
++}
++func (b *Broker) Claim(agent string) *Request {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	p := b.requests[agent]
++	if p == nil || p.claimed || !time.Now().Before(p.request.Expires) {
++		return nil
++	}
++	p.claimed = true
++	q := p.request
++	return &q
++}
++func (b *Broker) Complete(agent string, r Result) error {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	p := b.requests[agent]
++	if p == nil || !p.claimed || !time.Now().Before(p.request.Expires) || !r.validFor(p.request) {
++		return ErrInvalid
++	}
++	select {
++	case p.done <- r:
++		delete(b.requests, agent)
++		return nil
++	default:
++		return ErrInvalid
++	}
++}
+diff --git a/server/internal/share/local.go b/server/internal/share/local.go
+new file mode 100644
+index 0000000..5f266c3
+--- /dev/null
++++ b/server/internal/share/local.go
+@@ -0,0 +1,149 @@
++package share
++
++import (
++	"errors"
++	"io"
++	"os"
++	"path/filepath"
++	"strings"
++	"time"
++)
++
++// Local is constructed only by the agent, from local opt-in configuration.
++// It never accepts a root chosen by the server.
++type Local struct {
++	root   string
++	upload bool
++}
++
++func OpenLocal(root string, upload bool) (*Local, error) {
++	root, err := filepath.Abs(root)
++	if err != nil || filepath.Dir(root) == root {
++		return nil, ErrUnavailable
++	}
++	// Reject aliases and Windows reparse points along the entire path.
++	for p := root; ; p = filepath.Dir(p) {
++		if !directory(p) {
++			return nil, ErrUnavailable
++		}
++		if filepath.Dir(p) == p {
++			break
++		}
++	}
++	return &Local{root: root, upload: upload}, nil
++}
++func directory(p string) bool {
++	info, e := os.Lstat(p)
++	return e == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 && ordinary(p)
++}
++func (l *Local) resolve(path string) (string, error) {
++	if !ValidPath(path) {
++		return "", ErrInvalid
++	}
++	// Recheck the root and all ancestors, not just at startup.
++	for p := l.root; ; p = filepath.Dir(p) {
++		if !directory(p) {
++			return "", ErrUnavailable
++		}
++		if filepath.Dir(p) == p {
++			break
++		}
++	}
++	p := l.root
++	if path != "" {
++		for _, part := range strings.Split(path, "/") {
++			p = filepath.Join(p, part)
++			if !directory(p) {
++				return "", ErrUnavailable
++			}
++		}
++	}
++	return p, nil
++}
++func (l *Local) Execute(q Request) Result {
++	r := Result{ID: q.ID}
++	if q.Validate() != nil || q.ID == "" {
++		r.Error = "invalid"
++		return r
++	}
++	if !time.Now().Before(q.Expires) {
++		r.Error = "expired"
++		return r
++	}
++	p, e := l.resolve(q.Path)
++	if e != nil {
++		r.Error = "unavailable"
++		return r
++	}
++	switch q.Op {
++	case "list":
++		f, e := os.Open(p)
++		if e != nil {
++			r.Error = "unavailable"
++			return r
++		}
++		defer f.Close()
++		info, e := f.Stat()
++		current, ce := os.Lstat(p)
++		if e != nil || ce != nil || !info.IsDir() || !os.SameFile(info, current) || !ordinary(p) {
++			r.Error = "unavailable"
++			return r
++		}
++		// Read a bounded number; do not recurse or open file contents.
++		entries, e := f.ReadDir(MaxEntries + 1)
++		if e != nil && !errors.Is(e, io.EOF) {
++			r.Error = "unavailable"
++			return r
++		}
++		r.Entries = []Entry{}
++		r.UploadAllowed = l.upload
++		r.Truncated = len(entries) > MaxEntries
++		if r.Truncated {
++			entries = entries[:MaxEntries]
++		}
++		for _, d := range entries {
++			if !ValidName(d.Name()) || d.Type()&os.ModeSymlink != 0 || !ordinary(filepath.Join(p, d.Name())) {
++				continue
++			}
++			i, e := d.Info()
++			if e != nil || (!i.IsDir() && !i.Mode().IsRegular()) {
++				continue
++			}
++			size := i.Size()
++			if i.IsDir() {
++				size = 0
++			}
++			r.Entries = append(r.Entries, Entry{Name: d.Name(), Directory: i.IsDir(), Size: size, Modified: i.ModTime().UTC()})
++		}
++	case "upload":
++		if !l.upload {
++			r.Error = "disabled"
++			return r
++		}
++		// Only new .txt files in a locally enabled, dedicated directory. No replace,
++		// chmod, command execution, or interpretation of uploaded contents.
++		if !time.Now().Before(q.Expires) {
++			r.Error = "expired"
++			return r
++		}
++		f, e := os.OpenFile(filepath.Join(p, q.Name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
++		if e != nil {
++			if os.IsExist(e) {
++				r.Error = "exists"
++			} else {
++				r.Error = "unavailable"
++			}
++			return r
++		}
++		_, e = io.WriteString(f, q.Text)
++		if ce := f.Close(); e == nil {
++			e = ce
++		}
++		if e != nil {
++			r.Error = "unavailable"
++			return r
++		}
++		r.Stored = true
++	}
++	return r
++}
+diff --git a/server/internal/share/ordinary_other.go b/server/internal/share/ordinary_other.go
+new file mode 100644
+index 0000000..bc38b9b
+--- /dev/null
++++ b/server/internal/share/ordinary_other.go
+@@ -0,0 +1,5 @@
++//go:build !windows
++
++package share
++
++func ordinary(string) bool { return true }
+diff --git a/server/internal/share/ordinary_windows.go b/server/internal/share/ordinary_windows.go
+new file mode 100644
+index 0000000..1a50e49
+--- /dev/null
++++ b/server/internal/share/ordinary_windows.go
+@@ -0,0 +1,14 @@
++//go:build windows
++
++package share
++
++import "syscall"
++
++func ordinary(path string) bool {
++	p, e := syscall.UTF16PtrFromString(path)
++	if e != nil {
++		return false
++	}
++	a, e := syscall.GetFileAttributes(p)
++	return e == nil && a&syscall.FILE_ATTRIBUTE_REPARSE_POINT == 0
++}
+diff --git a/server/internal/share/protocol.go b/server/internal/share/protocol.go
+new file mode 100644
+index 0000000..bd64c98
+--- /dev/null
++++ b/server/internal/share/protocol.go
+@@ -0,0 +1,142 @@
++// Package share defines the opt-in, metadata-only StationShare protocol.
++// Uploads are limited to small inert text documents; there is no download,
++// command execution, overwrite, deletion, or arbitrary filesystem access.
++package share
++
++import (
++	"errors"
++	"strings"
++	"time"
++	"unicode"
++	"unicode/utf8"
++)
++
++const (
++	MaxEntries     = 200
++	MaxTextBytes   = 32 << 10
++	MaxPending     = 64
++	RequestTimeout = 12 * time.Second
++)
++
++var (
++	ErrInvalid     = errors.New("invalid shared directory request")
++	ErrBusy        = errors.New("shared directory request already pending")
++	ErrExpired     = errors.New("station did not respond; check connection and local sharing permission")
++	ErrUnavailable = errors.New("shared directory unavailable")
++)
++
++type Request struct {
++	ID      string    `json:"id,omitempty"`
++	Op      string    `json:"op"`
++	Path    string    `json:"path"`
++	Name    string    `json:"name,omitempty"`
++	Text    string    `json:"text,omitempty"`
++	Expires time.Time `json:"expires"`
++}
++type Entry struct {
++	Name      string    `json:"name"`
++	Directory bool      `json:"directory"`
++	Size      int64     `json:"size"`
++	Modified  time.Time `json:"modified"`
++}
++type Result struct {
++	ID            string  `json:"id"`
++	Entries       []Entry `json:"entries,omitempty"`
++	Truncated     bool    `json:"truncated,omitempty"`
++	Stored        bool    `json:"stored,omitempty"`
++	UploadAllowed bool    `json:"upload_allowed,omitempty"`
++	Error         string  `json:"error,omitempty"`
++}
++
++// Keep the same conservative name rules on Windows and Linux.
++func ValidName(s string) bool {
++	if s == "" || len(s) > 120 || !utf8.ValidString(s) || strings.HasPrefix(s, ".") || strings.HasSuffix(s, ".") || strings.HasSuffix(s, " ") || strings.ContainsAny(s, `\\/:*?"<>|`) {
++		return false
++	}
++	for _, r := range s {
++		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
++			return false
++		}
++	}
++	base := strings.ToUpper(strings.TrimSpace(strings.SplitN(s, ".", 2)[0]))
++	switch base {
++	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
++		return false
++	}
++	for _, p := range []string{"COM", "LPT"} {
++		if strings.HasPrefix(base, p) && utf8.RuneCountInString(strings.TrimPrefix(base, p)) == 1 && strings.Contains("123456789¹²³", strings.TrimPrefix(base, p)) {
++			return false
++		}
++	}
++	return true
++}
++func ValidPath(s string) bool {
++	if s == "" {
++		return true
++	}
++	if len(s) > 512 {
++		return false
++	}
++	parts := strings.Split(s, "/")
++	if len(parts) > 16 {
++		return false
++	}
++	for _, p := range parts {
++		if !ValidName(p) {
++			return false
++		}
++	}
++	return true
++}
++func ValidText(s string) bool {
++	if len(s) > MaxTextBytes || !utf8.ValidString(s) {
++		return false
++	}
++	for _, r := range s {
++		if unicode.IsControl(r) && r != '\t' && r != '\r' && r != '\n' {
++			return false
++		}
++	}
++	return true
++}
++func (r Request) Validate() error {
++	if !ValidPath(r.Path) {
++		return ErrInvalid
++	}
++	switch r.Op {
++	case "list":
++		if r.Name != "" || r.Text != "" {
++			return ErrInvalid
++		}
++	case "upload":
++		if !ValidName(r.Name) || !strings.HasSuffix(strings.ToLower(r.Name), ".txt") || !ValidText(r.Text) {
++			return ErrInvalid
++		}
++	default:
++		return ErrInvalid
++	}
++	return nil
++}
++func (r Result) validFor(q Request) bool {
++	if r.ID != q.ID || len(r.Entries) > MaxEntries {
++		return false
++	}
++	if r.Error != "" {
++		return len(r.Entries) == 0 && !r.Stored && !r.Truncated && !r.UploadAllowed && (r.Error == "unavailable" || r.Error == "disabled" || r.Error == "exists" || r.Error == "expired" || r.Error == "invalid")
++	}
++	if q.Op == "upload" {
++		return r.Stored && len(r.Entries) == 0 && !r.Truncated && !r.UploadAllowed
++	}
++	if r.Stored {
++		return false
++	}
++	seen := map[string]bool{}
++	for _, e := range r.Entries {
++		key := e.Name
++		if !ValidName(e.Name) || e.Size < 0 || e.Modified.IsZero() || e.Directory && e.Size != 0 || seen[key] {
++			return false
++		}
++		seen[key] = true
++	}
++	return true
++}
+diff --git a/server/internal/share/share_test.go b/server/internal/share/share_test.go
+new file mode 100644
+index 0000000..fc77ecd
+--- /dev/null
++++ b/server/internal/share/share_test.go
+@@ -0,0 +1,189 @@
++package share
++
++import (
++	"context"
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestValidation(t *testing.T) {
++	for _, path := range []string{"../outside", "a/../b", "C:/Windows", "/root", "a\\b", "a//b", ".env", "NUL.txt", "LPT¹.txt", "CON .txt", "a/.", "a/"} {
++		if ValidPath(path) {
++			t.Errorf("accepted %q", path)
++		}
++	}
++	for _, path := range []string{"", "Documents", "Документы/Reports 2026"} {
++		if !ValidPath(path) {
++			t.Errorf("rejected %q", path)
++		}
++	}
++	for _, name := range []string{"report.exe", "report.ps1", "report.txt.exe", "report.txt:alternate", ".hidden.txt"} {
++		if (Request{Op: "upload", Name: name, Text: "test"}).Validate() == nil {
++			t.Errorf("accepted %q", name)
++		}
++	}
++	for _, text := range []string{"a\x00b", string([]byte{0xff}), strings.Repeat("a", MaxTextBytes+1)} {
++		if (Request{Op: "upload", Name: "report.txt", Text: text}).Validate() == nil {
++			t.Error("invalid text accepted")
++		}
++	}
++}
++func TestLocalListingAndUpload(t *testing.T) {
++	root := filepath.Join(t.TempDir(), "StationShare")
++	if e := os.MkdirAll(filepath.Join(root, "Docs"), 0700); e != nil {
++		t.Fatal(e)
++	}
++	if e := os.WriteFile(filepath.Join(root, "Docs", "old.txt"), []byte("old"), 0600); e != nil {
++		t.Fatal(e)
++	}
++	if e := os.WriteFile(filepath.Join(root, ".hidden"), []byte("private"), 0600); e != nil {
++		t.Fatal(e)
++	}
++	local, e := OpenLocal(root, false)
++	if e != nil {
++		t.Fatal(e)
++	}
++	q := Request{ID: "id", Op: "list", Expires: time.Now().Add(time.Minute)}
++	r := local.Execute(q)
++	if r.Error != "" || len(r.Entries) != 1 || r.Entries[0].Name != "Docs" || !r.Entries[0].Directory {
++		t.Fatalf("root: %+v", r)
++	}
++	q.Path = "Docs"
++	r = local.Execute(q)
++	if r.Error != "" || len(r.Entries) != 1 || r.Entries[0].Size != 3 {
++		t.Fatalf("child: %+v", r)
++	}
++	q.Op = "upload"
++	q.Name = "new.txt"
++	q.Text = "hello"
++	if r = local.Execute(q); r.Error != "disabled" {
++		t.Fatalf("read only: %+v", r)
++	}
++	local, e = OpenLocal(root, true)
++	if e != nil {
++		t.Fatal(e)
++	}
++	r = local.Execute(q)
++	if !r.Stored || r.Error != "" {
++		t.Fatalf("upload: %+v", r)
++	}
++	b, e := os.ReadFile(filepath.Join(root, "Docs", "new.txt"))
++	if e != nil || string(b) != "hello" {
++		t.Fatalf("content: %q, %v", b, e)
++	}
++	q.Text = "replacement"
++	if r = local.Execute(q); r.Error != "exists" || r.Stored {
++		t.Fatalf("overwrite: %+v", r)
++	}
++	b, e = os.ReadFile(filepath.Join(root, "Docs", "new.txt"))
++	if e != nil || string(b) != "hello" {
++		t.Fatal("overwrote existing file")
++	}
++	q.Name = "future.txt"
++	q.Expires = time.Now().Add(-time.Second)
++	if r = local.Execute(q); r.Error != "expired" {
++		t.Fatalf("expiry: %+v", r)
++	}
++	if _, e = os.Stat(filepath.Join(root, "Docs", "future.txt")); !os.IsNotExist(e) {
++		t.Fatal("expired request created file")
++	}
++}
++func TestLocalRejectsAliases(t *testing.T) {
++	root := t.TempDir()
++	outside := t.TempDir()
++	if e := os.Symlink(outside, filepath.Join(root, "alias")); e != nil {
++		t.Skipf("symlink unavailable: %v", e)
++	}
++	local, e := OpenLocal(root, true)
++	if e != nil {
++		t.Fatal(e)
++	}
++	q := Request{ID: "id", Op: "list", Expires: time.Now().Add(time.Minute)}
++	if r := local.Execute(q); r.Error != "" || len(r.Entries) != 0 {
++		t.Fatalf("alias visible: %+v", r)
++	}
++	q.Path = "alias"
++	if r := local.Execute(q); r.Error != "unavailable" {
++		t.Fatalf("alias followed: %+v", r)
++	}
++	q.Op = "upload"
++	q.Name = "test.txt"
++	q.Text = "test"
++	if r := local.Execute(q); r.Stored || r.Error != "unavailable" {
++		t.Fatalf("alias upload: %+v", r)
++	}
++	if _, e = os.Stat(filepath.Join(outside, "test.txt")); !os.IsNotExist(e) {
++		t.Fatal("wrote outside root")
++	}
++}
++func waitClaim(t *testing.T, b *Broker, agent string) *Request {
++	t.Helper()
++	until := time.Now().Add(time.Second)
++	for time.Now().Before(until) {
++		if q := b.Claim(agent); q != nil {
++			return q
++		}
++		time.Sleep(time.Millisecond)
++	}
++	t.Fatal("request not delivered")
++	return nil
++}
++func TestBrokerIsolationAndCancellation(t *testing.T) {
++	b := NewBroker()
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	done := make(chan Result, 1)
++	errs := make(chan error, 1)
++	go func() { r, e := b.Submit(ctx, "a", Request{Op: "list"}); done <- r; errs <- e }()
++	q := waitClaim(t, b, "a")
++	if q.ID == "" || b.Claim("b") != nil || b.Claim("a") != nil {
++		t.Fatal("delivery was not isolated")
++	}
++	if _, e := b.Submit(ctx, "a", Request{Op: "list"}); !errors.Is(e, ErrBusy) {
++		t.Fatalf("busy: %v", e)
++	}
++	r := Result{ID: q.ID, Entries: []Entry{{Name: "test.txt", Size: 3, Modified: time.Now()}}}
++	if e := b.Complete("b", r); !errors.Is(e, ErrInvalid) {
++		t.Fatal("other station completed request")
++	}
++	bad := r
++	bad.ID = "wrong"
++	if b.Complete("a", bad) == nil {
++		t.Fatal("wrong request ID accepted")
++	}
++	if e := b.Complete("a", r); e != nil {
++		t.Fatal(e)
++	}
++	select {
++	case out := <-done:
++		if len(out.Entries) != 1 || <-errs != nil {
++			t.Fatal("no result")
++		}
++	case <-time.After(time.Second):
++		t.Fatal("timed out")
++	}
++	if b.Complete("a", r) == nil {
++		t.Fatal("duplicate accepted")
++	}
++	ctx2, cancel2 := context.WithCancel(context.Background())
++	defer cancel2()
++	err2 := make(chan error, 1)
++	go func() { _, e := b.Submit(ctx2, "a", Request{Op: "list"}); err2 <- e }()
++	q = waitClaim(t, b, "a")
++	cancel2()
++	select {
++	case e := <-err2:
++		if !errors.Is(e, ErrExpired) {
++			t.Fatalf("cancel: %v", e)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("cancel blocked")
++	}
++	if b.Complete("a", Result{ID: q.ID}) == nil {
++		t.Fatal("late response accepted")
++	}
++}
+diff --git a/server/internal/webui/static/app.js b/server/internal/webui/static/app.js
+index 85814c8..7bd1091 100644
+--- a/server/internal/webui/static/app.js
++++ b/server/internal/webui/static/app.js
+@@ -133,92 +133,77 @@ views.templates=async()=>{const t=await api('/templates');return E('div',{},tool
+ views.alerts=async()=>{const a=await api('/alerts');return panel('История пороговых оповещений',table(['Станция','Метрика','Значение / порог','Время','Статус'],a.map(x=>[link(x.hostname,()=>agentDetails(x.agent_id)),x.metric.toUpperCase(),pct(x.value)+' / '+pct(x.threshold),date(x.created_at),x.acknowledged_at?'Принято '+date(x.acknowledged_at):operator()?button('Принять',async()=>{await api('/alerts/'+x.id+'/ack','POST',{});render()}):'Новое']))) };
+ views.users=async()=>{const u=await api('/users');return E('div',{},toolbar(E('span',{class:'spacer'}),button('Добавить пользователя',()=>modal('Новый пользователь',form([field('Имя','username','text','',{required:true}),field('Пароль (14–72 символа ASCII)','password','password','',{required:true,minlength:14,maxlength:72}),selectField('Роль','role',[['viewer','Наблюдатель'],['operator','Оператор'],['admin','Администратор']])],f=>api('/users','POST',Object.fromEntries(f)))),'primary')),panel('Пользователи и роли',table(['Имя','Роль','Статус','Действия'],u.map(x=>[x.username,x.role,badge(x.active?'online':'offline'),x.active&&x.id!==me.id?button('Отключить',async()=>{if(confirm('Отключить пользователя?')){await api('/users/'+x.id,'DELETE');render()}},'danger'):null]))))};
+ views.audit=async()=>{const a=await api('/audit');return panel('Последние 200 действий',table(['Время','Пользователь / агент','Действие','Объект'],a.map(x=>[date(x.created_at),x.username||short(x.actor),x.action,x.target])))};
+-// Maintenance imports live only in browser memory; discard them at logout.
+-let filePanes=[{},{}], stationSnapshots=new Map();
+-function clearMaintenance(){filePanes=[{},{}];stationSnapshots.clear();}
+-async function readMaintenanceJSON(file){if(!file||file.size>4*1024*1024)throw Error('Максимальный размер JSON — 4 МиБ');return JSON.parse((await file.text()).replace(/^\uFEFF/,''));}
+-function pickFile(inputLabel,attributes,read){const input=E('input',{type:'file',...attributes});input.addEventListener('change',async()=>{input.disabled=true;const actor=me?.id;try{const result=await read(input.files);if(me?.id!==actor||!admin())return;return result}catch(e){notify(e.message)}finally{input.value='';input.disabled=false}});return E('label',{class:'maintenance-picker'},inputLabel,input)}
++// No imported snapshots: each directory is requested live from the selected agent.
++let filePanes=[{},{}];
++function clearMaintenance(){filePanes=[{},{}];}
+ function humanSize(n){if(n<1024)return n+' Б';if(n<1048576)return (n/1024).toFixed(1)+' КиБ';if(n<1073741824)return (n/1048576).toFixed(1)+' МиБ';return (n/1073741824).toFixed(1)+' ГиБ'}
+ views.files=async()=>{
+   if(!admin())return empty('Требуются права администратора');
+-  const actor=me.id, [agents,groups]=await Promise.all([api('/agents/'),api('/groups')]);
++  const actor=me.id,[agents,groups]=await Promise.all([api('/agents/'),api('/groups')]);
+   const live=()=>admin()&&me?.id===actor&&page==='files';
+   function pane(i){
+-    const state=filePanes[i], view=Symbol('file-pane');state.view=view;
+-    const body=E('div',{class:'file-body'}), label=E('div',{class:'file-path'}), search=E('input',{placeholder:'Поиск','aria-label':'Поиск файлов'}),sort=E('select',{'aria-label':'Сортировка'},[['name','Имя'],['size','Размер'],['date','Дата']].map(([value,t])=>E('option',{value},t)));
++    const state=filePanes[i],view=Symbol('file-pane');state.view=view;
++    const body=E('div',{class:'file-body'}),label=E('div',{class:'file-path'}),search=E('input',{placeholder:'Поиск','aria-label':'Поиск файлов'}),sort=E('select',{'aria-label':'Сортировка'},[['name','Имя'],['size','Размер'],['date','Дата']].map(([value,t])=>E('option',{value},t)));
+     const group=E('select',{'aria-label':'Группа'},E('option',{value:''},'Все станции'),groups.map(g=>E('option',{value:g.id},g.name)));
+-    const station=E('select',{'aria-label':'Станция'}), status=E('p',{class:'muted'}), drop=E('div',{class:'file-drop',tabindex:'0',hidden:true},'Перетащите файлы сюда — только в выбранную локальную папку');
+-    let generation=0, selection=0, copying=false, entries=[];
++    const station=E('select',{'aria-label':'Станция'}),status=E('p',{class:'muted',role:'status'}),drop=E('div',{class:'file-drop',tabindex:'0',hidden:true},'Перетащите .txt (UTF-8, до 32 КиБ) в эту папку');
++    const picker=E('input',{type:'file',accept:'.txt,text/plain',multiple:true,'aria-label':'Отправить текстовые файлы',disabled:true});
++    let generation=0,selection=0,copying=false,ready=false,entries=[],truncated=false,uploadAllowed=false;
+     function active(){return live()&&filePanes[i]===state&&state.view===view;}
++    function controls(){group.disabled=copying;station.disabled=copying;picker.disabled=!ready||!uploadAllowed||copying;drop.hidden=!ready||!uploadAllowed;drop.classList.toggle('busy',copying);}
++    function pathLabel(){label.textContent=state.agent?(agents.find(a=>a.id===state.agent)?.hostname||'Станция')+' / StationShare'+(state.path?'/'+state.path:''):'Выберите группу и рабочую станцию';}
+     function draw(){
+-      const snap=stationSnapshots.get(state.agent), local=!!state.handle;
+-      label.textContent=local?'Локальная папка / '+state.root.name+(state.path?'/'+state.path:''):state.agent?(agents.find(a=>a.id===state.agent)?.hostname||'Станция')+' / '+(snap?.label||'Корень')+(state.path?'/'+state.path:''):'Выберите станцию или локальную папку';
+-      drop.hidden=!local;
+-      status.textContent=local?'Локальный каталог браузера; файлы не отправляются агенту.':snap?'Импортированный снимок от '+date(snap.created)+'; не состояние в реальном времени.':'Для просмотра станции импортируйте снимок разрешённого каталога.';
+-      const items=local?entries.filter(e=>e.name.toLocaleLowerCase().includes(search.value.toLocaleLowerCase())).sort((a,b)=>Number(b.directory)-Number(a.directory)||(sort.value==='size'?b.size-a.size:sort.value==='date'?Date.parse(b.modified)-Date.parse(a.modified):0)||a.name.localeCompare(b.name,'ru')):snap?maintenanceData.children(snap,state.path||'',search.value,sort.value):[];
+-      const rows=items.map(e=>{const name=e.name||e.path.split('/').at(-1);return [e.directory?link('▸ '+name,async()=>{if(copying)return;state.path=local?[state.path,name].filter(Boolean).join('/'):e.path;search.value='';await refresh()}):local?link(name,async()=>{if(!active()||!state.handle)return;const handle=state.handle, file=await (await handle.getFileHandle(name)).getFile();if(!active()||state.handle!==handle)return;const url=URL.createObjectURL(file),a=E('a',{href:url,download:name});a.click();setTimeout(()=>URL.revokeObjectURL(url),30000)}):E('span',{title:name},name),e.directory?'Каталог':humanSize(e.size),date(e.modified)]});
++      pathLabel();controls();
++      if(!ready)return;
++      const items=maintenanceData.filterEntries(entries,search.value,sort.value);
++      const rows=items.map(e=>[e.directory?link('▸ '+e.name,async()=>{if(copying)return;state.path=[state.path,e.name].filter(Boolean).join('/');search.value='';await refresh()}):E('span',{title:e.name},e.name),e.directory?'Каталог':humanSize(e.size),date(e.modified)]);
+       if(state.path)rows.unshift([link('↰ ..',async()=>{if(copying)return;state.path=state.path.split('/').slice(0,-1).join('/');search.value='';await refresh()}),'','']);
+-      body.replaceChildren(table(['Имя','Размер','Изменён'],rows),E('small',{},items.length+' записей'));
++      body.replaceChildren(table(['Имя','Размер','Изменён'],rows),E('small',{},items.length+' записей'+(truncated?' · показаны первые 200 записей каталога':'')));
+     }
+     async function refresh(){
+-      if(copying)return;
+-      const token=++generation;
+-      if(state.root){
+-        state.handle=null;drop.hidden=true;body.replaceChildren(empty('Чтение локальной папки…'));
+-        let handle=state.root;
+-        for(const part of (state.path||'').split('/').filter(Boolean))handle=await handle.getDirectoryHandle(part);
+-        const list=[];
+-        for await(const [name,h] of handle.entries()){
+-          if(list.length>=5000)throw Error('В папке более 5000 записей');
+-          const f=h.kind==='file'?await h.getFile():null;
+-          list.push({name,directory:h.kind==='directory',size:f?.size||0,modified:f?new Date(f.lastModified).toISOString():null});
+-        }
++      if(copying)return;const token=++generation,id=state.agent,path=state.path||'';
++      ready=false;uploadAllowed=false;entries=[];pathLabel();controls();
++      if(!id){body.replaceChildren(empty('Выберите рабочую станцию'));status.textContent='Доступ к StationShare должен быть разрешён на самой станции.';return;}
++      body.replaceChildren(empty('Запрос каталога у агента…'));status.textContent='Ожидание ответа по WebSocket.';
++      try{
++        const data=await api('/agents/'+encodeURIComponent(id)+'/share/list','POST',{path});
+         if(!active()||token!==generation)return;
+-        state.handle=handle;entries=list;
+-      }
+-      if(active()&&token===generation)draw();
++        entries=maintenanceData.liveEntries(data.entries||[]);truncated=!!data.truncated;uploadAllowed=data.upload_allowed===true;ready=true;status.textContent='Получено от агента '+date(new Date())+'. '+(uploadAllowed?'Приём текстовых файлов разрешён.':'Только просмотр: локальная загрузка отключена.');draw();
++      }catch(e){if(!active()||token!==generation)return;body.replaceChildren(empty(e.message));status.textContent='Не удалось получить каталог. Проверьте подключение и локальное разрешение.';controls();}
+     }
+-    async function loadStations(){
+-      const token=++selection, gid=group.value;
+-      state.group=gid;
++    async function loadStations(reset=false){
++      if(copying)return;const token=++selection,gid=group.value;state.group=gid;
++      if(reset){generation++;state.agent='';state.path='';ready=false;entries=[];station.replaceChildren(E('option',{value:''},'Загрузка станций…'));await refresh()}
+       const members=gid?await api('/groups/'+encodeURIComponent(gid)+'/members'):null;
+       if(!active()||token!==selection)return;
+       const list=maintenanceData.filterAgents(agents,members);
+       station.replaceChildren(E('option',{value:''},'Выберите станцию'),...list.map(a=>E('option',{value:a.id},a.hostname+' · '+(states[a.status]||a.status))));
+-      if(!list.some(a=>a.id===state.agent)){state.agent='';if(!state.root)state.path='';}
+-      station.value=state.agent||'';draw();
++      if(!list.some(a=>a.id===state.agent)){state.agent='';state.path='';}
++      station.value=state.agent||'';await refresh();
+     }
+     group.value=groups.some(g=>g.id===state.group)?state.group:'';
+-    group.addEventListener('change',()=>loadStations().catch(e=>notify(e.message)));
+-    station.addEventListener('change',()=>{if(copying)return;state.agent=station.value;state.root=null;state.handle=null;state.path='';search.value='';generation++;draw()});
++    group.addEventListener('change',()=>loadStations(true).catch(e=>notify(e.message)));
++    station.addEventListener('change',()=>{if(copying)return;state.agent=station.value;state.path='';search.value='';refresh()});
+     search.addEventListener('input',draw);sort.addEventListener('change',draw);
+     async function copyFiles(files){
+-      if(!active()||!state.handle||copying||!files.length)return;
+-      if(files.length>100)throw Error('Не более 100 файлов за операцию');
+-      const handle=state.handle;
+-      if(!confirm('Скопировать '+files.length+' файл(ов) в локальную папку '+handle.name+'?'))return;
+-      copying=true;group.disabled=true;station.disabled=true;drop.classList.add('busy');let done=0;
+-      try{
+-        for(const file of files){
+-          if(!active()||state.handle!==handle)break;
+-          if(!maintenanceData.validDropName(file.name))throw Error('Недопустимое имя файла');
+-          let existing=false;
+-          try{await handle.getFileHandle(file.name);existing=true}catch(e){if(e.name!=='NotFoundError')throw e}
+-          if(existing)throw Error('Файл уже существует: '+file.name);
+-          if(!active()||state.handle!==handle)break;
+-          const target=await handle.getFileHandle(file.name,{create:true}), writer=await target.createWritable();
+-          try{await writer.write(file);await writer.close();done++}catch(e){try{await writer.abort()}catch{}throw e}
+-        }
+-        notify('Скопировано локально: '+done);
+-      }catch(e){notify('Скопировано: '+done+'. '+e.message)}finally{copying=false;group.disabled=false;station.disabled=false;drop.classList.remove('busy');if(active())await refresh()}
++      if(!active()||!ready||!uploadAllowed||copying||!files.length)return;
++      if(files.length>5)throw Error('Не более пяти текстовых файлов за операцию');
++      const id=state.agent,path=state.path||'',dest=label.textContent,prepared=[];
++      // Preflight all files; do not silently decode invalid UTF-8 or retry an uncertain upload.
++      for(const file of files){if(!maintenanceData.validUpload(file.name,file.size))throw Error('Разрешены только .txt до 32 КиБ: '+file.name);const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(await file.arrayBuffer());if(!maintenanceData.validText(text))throw Error('Файл должен содержать обычный текст UTF-8');prepared.push({name:file.name,text});}
++      if(!active()||!ready||!uploadAllowed||copying||state.agent!==id||(state.path||'')!==path)return;
++      if(!confirm('Отправить '+prepared.length+' текстовых файл(ов) в '+dest+'? Существующие файлы не будут заменены.'))return;
++      copying=true;controls();let done=0;
++      try{for(const file of prepared){if(!active())break;const result=await api('/agents/'+encodeURIComponent(id)+'/share/upload','POST',{path,...file});if(!result.stored)throw Error('Станция не подтвердила запись');done++;status.textContent='Отправлено: '+done+' / '+prepared.length;}notify('Станция подтвердила запись: '+done+' файл(ов)');}
++      catch(e){notify('Подтверждено: '+done+'. '+e.message)}finally{copying=false;if(active()){controls();await refresh()}}
+     }
+-    drop.addEventListener('dragover',e=>{e.preventDefault();if(state.handle&&!copying)drop.classList.add('drag-over')});
++    drop.addEventListener('dragover',e=>{e.preventDefault();if(ready&&uploadAllowed&&!copying)drop.classList.add('drag-over')});
+     drop.addEventListener('dragleave',()=>drop.classList.remove('drag-over'));
+     drop.addEventListener('drop',e=>{e.preventDefault();drop.classList.remove('drag-over');copyFiles([...e.dataTransfer.files]).catch(x=>notify(x.message))});
+-    loadStations().then(refresh).catch(e=>notify(e.message));
+-    return panel(i===0?'Левая панель':'Правая панель',E('div',{class:'file-controls'},group,station),E('div',{class:'maintenance-picks'},pickFile('Снимок выбранной станции',{accept:'.json,application/json'},async files=>{const id=state.agent;if(!id)throw Error('Сначала выберите станцию');const snap=maintenanceData.snapshot(await readMaintenanceJSON(files[0]));if(active()&&state.agent===id&&!copying){stationSnapshots.set(id,snap);state.root=null;state.handle=null;state.path='';generation++;draw()}}),button('Выбрать локальную папку',async()=>{if(copying)return;if(!window.showDirectoryPicker)throw Error('Для записи в локальную папку нужен Chromium с File System Access API');const root=await window.showDirectoryPicker({mode:'readwrite'});if(!active())return;state.root=root;state.handle=null;state.path='';state.agent='';station.value='';search.value='';await refresh()})),E('div',{class:'actions'},button('Корень',async()=>{if(copying)return;state.path='';search.value='';await refresh()}),button('Обновить папку',refresh),button('Очистить',()=>{if(copying)return;generation++;state.root=null;state.handle=null;state.agent='';state.path='';station.value='';draw()})),label,status,E('div',{class:'file-controls'},search,sort),body,drop,E('small',{},'Локальные файлы можно сохранить и открыть вручную в ОС. Удалённый запуск не выполняется.'));
++    picker.addEventListener('change',async()=>{try{await copyFiles([...picker.files])}catch(e){notify(e.message)}finally{picker.value=''}});
++    loadStations().catch(e=>notify(e.message));
++    return panel(i===0?'Левая панель':'Правая панель',E('div',{class:'file-controls'},group,station),E('div',{class:'actions'},button('Корень',async()=>{if(copying)return;state.path='';search.value='';await refresh()}),button('Обновить папку',refresh),button('Очистить',()=>{if(copying)return;state.agent='';state.path='';station.value='';refresh()})),label,status,E('div',{class:'file-controls'},search,sort),body,drop,E('label',{class:'maintenance-picker'},'Выбрать файлы',picker));
+   }
+-  return E('div',{},panel('Двухпанельный обозреватель',E('p',{},'Выберите группу и станцию для просмотра импортированного снимка. Для копирования файлов перетаскиванием выберите локальную папку браузера. Прямого подключения к диску станции и удалённого запуска нет.')),E('div',{class:'file-panels'},pane(0),pane(1)));
++  return E('div',{},panel('Двухпанельный обозреватель',E('p',{},'Выберите группу и станцию. Каталог запрашивается у агента в реальном времени. Корень — локально разрешённая папка StationShare, не корень диска. Доступны метаданные и загрузка небольших текстовых файлов при отдельном локальном разрешении.')),E('div',{class:'file-panels'},pane(0),pane(1)));
+ };
+ views.applications=async()=>{
+   if(!admin())return empty('Требуются права администратора');
+diff --git a/server/internal/webui/static/maintenance-data.js b/server/internal/webui/static/maintenance-data.js
+index ad3ce75..7a4cbe0 100644
+--- a/server/internal/webui/static/maintenance-data.js
++++ b/server/internal/webui/static/maintenance-data.js
+@@ -1,50 +1,21 @@
+ 'use strict';
+-// Import only metadata. No file contents, agent requests, storage, or upload.
++// Metadata from a single live directory, never a recursive snapshot.
+ const maintenanceData = (() => {
+-  const maxEntries = 5000;
+-  const validPath = p => typeof p === 'string' && p.length > 0 && p.length <= 1024 &&
+-    !/[\\:\x00-\x1f\x7f]/.test(p) && p.split('/').length <= 32 &&
+-    p.split('/').every(v => v && v !== '.' && v !== '..');
+-  const validDate = x => typeof x === 'string' && x.length <= 40 && Number.isFinite(Date.parse(x));
+-  function snapshot(x) {
+-    if (!x || x.format !== 'station-files-v1' || typeof x.label !== 'string' || !x.label.trim() || x.label.length > 100 || !validDate(x.created) || !Array.isArray(x.entries) || x.entries.length > maxEntries || typeof x.truncated !== 'boolean') throw Error('Некорректный снимок файлов');
+-    const entries = new Map();
+-    for (const e of x.entries) {
+-      if (!e || !validPath(e.path) || typeof e.directory !== 'boolean' || !Number.isSafeInteger(e.size) || e.size < 0 || !validDate(e.modified) || entries.has(e.path)) throw Error('Некорректная запись снимка');
+-      entries.set(e.path, {path:e.path, directory:e.directory, size:e.directory?0:e.size, modified:e.modified});
+-    }
+-    for (const p of entries.keys()) {
+-      const pos=p.lastIndexOf('/');
+-      if (pos>=0 && !entries.get(p.slice(0,pos))?.directory) throw Error('В снимке отсутствует родительский каталог');
+-    }
+-    return {label:x.label, created:x.created, entries:[...entries.values()], truncated:x.truncated};
+-  }
+-  function fromFiles(files) {
+-    if (!files.length || files.length>maxEntries) throw Error('Выберите непустой каталог, не более 5000 файлов');
+-    const entries=new Map();let label='';
+-    for(const f of files){
+-      const parts=String(f.webkitRelativePath||'').split('/');
+-      if(parts.length<2)throw Error('Требуется выбор каталога');
+-      if(!label)label=parts[0];if(parts[0]!==label)throw Error('Выберите один каталог');
+-      const modified=new Date(f.lastModified).toISOString();
+-      for(let i=2;i<parts.length;i++){const path=parts.slice(1,i).join('/');if(!entries.has(path))entries.set(path,{path,directory:true,size:0,modified});}
+-      const path=parts.slice(1).join('/');if(entries.has(path))throw Error('Повторяющийся путь');entries.set(path,{path,directory:false,size:f.size,modified});
+-      if(entries.size>maxEntries)throw Error('Слишком много записей; выберите меньший каталог');
+-    }
+-    return snapshot({format:'station-files-v1',label,created:new Date().toISOString(),entries:[...entries.values()],truncated:false});
+-  }
+-  function filterAgents(agents,members) {
+-    if(members===null)return agents;
+-    if(!Array.isArray(members))throw Error('Некорректный состав группы');
+-    const ids=new Set(members);return agents.filter(a=>ids.has(a.id));
+-  }
++  const maxBytes=32*1024;
++  const encoder=new TextEncoder();
+   function validDropName(name) {
+-    return typeof name==='string' && name.length>0 && name.length<=255 && !/[\\/:*?"<>|\x00-\x1f\x7f]/.test(name) && !/[. ]$/.test(name) && name!=='.' && name!=='..' && !/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(name);
++    if(typeof name!=='string'||!name.length||encoder.encode(name).length>120||/^[.]|[. ]$|[\\/:*?"<>|\p{Cc}\p{Cf}]/u.test(name))return false;
++    return !/^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])$/i.test(name.split('.')[0].trim());
+   }
+-  function children(s,path,search,sort) {
+-    const prefix=path?path+'/':'';
+-    return s.entries.filter(e=>e.path.startsWith(prefix)&&!e.path.slice(prefix.length).includes('/')&&e.path.slice(prefix.length).toLocaleLowerCase().includes(search.toLocaleLowerCase())).sort((a,b)=>Number(b.directory)-Number(a.directory)||(sort==='size'?b.size-a.size:sort==='date'?Date.parse(b.modified)-Date.parse(a.modified):0)||a.path.localeCompare(b.path,'ru'));
++  function validUpload(name,size){return validDropName(name)&&/\.txt$/i.test(name)&&Number.isSafeInteger(size)&&size>=0&&size<=maxBytes;}
++  function validText(text){return typeof text==='string'&&encoder.encode(text).length<=maxBytes&&!/[\p{Cc}]/u.test(text.replace(/[\t\r\n]/g,''));}
++  function liveEntries(entries){
++    if(!Array.isArray(entries)||entries.length>200)throw Error('Некорректный ответ станции');
++    const seen=new Set();
++    return entries.map(e=>{if(!e||!validDropName(e.name)||typeof e.directory!=='boolean'||!Number.isSafeInteger(e.size)||e.size<0||e.directory&&e.size!==0||typeof e.modified!=='string'||!Number.isFinite(Date.parse(e.modified))||seen.has(e.name))throw Error('Некорректная запись каталога');seen.add(e.name);return {name:e.name,directory:e.directory,size:e.size,modified:e.modified};});
+   }
+-  return {snapshot,fromFiles,filterAgents,validDropName,children};
++  function filterAgents(agents,members){if(members===null)return agents;if(!Array.isArray(members))throw Error('Некорректный состав группы');const ids=new Set(members);return agents.filter(a=>ids.has(a.id));}
++  function filterEntries(entries,search,sort){return entries.filter(e=>e.name.toLocaleLowerCase().includes(search.toLocaleLowerCase())).sort((a,b)=>Number(b.directory)-Number(a.directory)||(sort==='size'?b.size-a.size:sort==='date'?Date.parse(b.modified)-Date.parse(a.modified):0)||a.name.localeCompare(b.name,'ru'));}
++  return {liveEntries,filterAgents,validDropName,validUpload,validText,filterEntries};
+ })();
+ if(typeof module!=='undefined')module.exports=maintenanceData;
+diff --git a/server/scripts/maintenance-data.test.cjs b/server/scripts/maintenance-data.test.cjs
+index 1ec39c8..1a48994 100644
+--- a/server/scripts/maintenance-data.test.cjs
++++ b/server/scripts/maintenance-data.test.cjs
+@@ -1,22 +1,14 @@
+-const assert = require('node:assert/strict');
+-const d = require('../internal/webui/static/maintenance-data.js');
+-const now = '2026-12-13T12:00:00Z';
+-const dir = {path:'Documents',directory:true,size:0,modified:now};
+-const file = {path:'Documents/report.txt',directory:false,size:120,modified:now};
+-const source = {format:'station-files-v1',label:'Station 1',created:now,entries:[dir,file],truncated:false};
+-const snapshot = d.snapshot(source);
+-assert.equal(d.children(snapshot,'','','name')[0].path,'Documents');
+-assert.equal(d.children(snapshot,'Documents','report','size')[0].size,120);
+-assert.equal(d.children(snapshot,'Documents','missing','name').length,0);
+-for (const path of ['../test','Documents/../test','/etc/passwd','C:/Users','Documents\\test','a//b','./b']) assert.throws(()=>d.snapshot({...source,entries:[{...file,path}]}));
+-assert.throws(()=>d.snapshot({...source,entries:[file]}));
+-assert.throws(()=>d.snapshot({...source,entries:[dir,dir]}));
+-assert.throws(()=>d.snapshot({...source,entries:[{...file,size:-1}]}));
+-const selected = d.fromFiles([{webkitRelativePath:'Public/docs/a.txt',size:5,lastModified:Date.parse(now)}]);
+-assert.equal(selected.label,'Public');assert.equal(selected.entries.length,2);
+-console.log('Maintenance data tests passed');
+-assert.deepEqual(d.filterAgents([{id:'a'},{id:'b'}],['b']),[{id:'b'}]);
+-assert.deepEqual(d.filterAgents([{id:'a'}],null),[{id:'a'}]);
+-assert.throws(()=>d.filterAgents([],{}));
+-for(const name of ['../test','C:foo','NUL.txt','COM1.exe','file.','a/b','a\\b',''])assert.equal(d.validDropName(name),false,name);
+-assert.equal(d.validDropName('report.pdf'),true);
++const assert=require('node:assert/strict');
++const d=require('../internal/webui/static/maintenance-data.js');
++const now='2026-12-13T12:00:00Z';
++const dir={name:'Documents',directory:true,size:0,modified:now};
++const file={name:'report.txt',directory:false,size:120,modified:now};
++const entries=d.liveEntries([file,dir]);
++assert.equal(d.filterEntries(entries,'','name')[0].name,'Documents');
++assert.equal(d.filterEntries(entries,'report','size')[0].size,120);
++assert.equal(d.filterEntries(entries,'missing','name').length,0);
++for(const name of ['../test','/etc/passwd','C:/Users','Documents\\test','a/b','.env','CON .txt','NUL.txt','COM1.exe','file.','']){assert.throws(()=>d.liveEntries([{...file,name}]));assert.equal(d.validDropName(name),false,name);}
++assert.throws(()=>d.liveEntries([file,file]));assert.throws(()=>d.liveEntries([{...file,size:-1}]));
++assert.deepEqual(d.filterAgents([{id:'a'},{id:'b'}],['b']),[{id:'b'}]);assert.deepEqual(d.filterAgents([{id:'a'}],null),[{id:'a'}]);assert.throws(()=>d.filterAgents([],{}));
++assert.equal(d.validUpload('report.txt',32768),true);assert.equal(d.validUpload('report.txt',32769),false);assert.equal(d.validUpload('report.exe',2),false);assert.equal(d.validText('Тест\n'),true);assert.equal(d.validText('abc\0'),false);assert.equal(d.validText('a'.repeat(32769)),false);
++console.log('Live shared directory UI data tests passed');

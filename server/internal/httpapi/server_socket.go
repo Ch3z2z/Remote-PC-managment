@@ -8,6 +8,7 @@ import (
 
 	"rmm.local/server/internal/jobs"
 	"rmm.local/server/internal/platform"
+	"rmm.local/server/internal/share"
 )
 
 type socketReply struct {
@@ -17,7 +18,7 @@ type socketReply struct {
 	Error string `json:"error,omitempty"`
 }
 
-// Only fixed v2 diagnostics use this transport. The authenticated ID is
+// Fixed v2 diagnostics and the opt-in shared directory use this transport. The authenticated ID is
 // supplied by the existing WS session, never by the message payload.
 func (a API) wsV2(ctx context.Context, id string, raw json.RawMessage) socketReply {
 	reply := socketReply{Type: "v2_response"}
@@ -60,6 +61,22 @@ func (a API) wsV2(ctx context.Context, id string, raw json.RawMessage) socketRep
 			break
 		}
 		err = a.Jobs.Update(ctx, id, update.Target, update.Lease, update.State, update.Result)
+	case "share_claim":
+		var empty map[string]json.RawMessage
+		if a.Share == nil || json.Unmarshal(request.Data, &empty) != nil || empty == nil || len(empty) != 0 {
+			err = platform.ErrInvalid
+			break
+		}
+		reply.Data = a.Share.Claim(id)
+	case "share_result":
+		var x share.Result
+		if a.Share == nil || json.Unmarshal(request.Data, &x) != nil {
+			err = platform.ErrInvalid
+			break
+		}
+		if a.Share.Complete(id, x) != nil {
+			err = platform.ErrInvalid
+		}
 	default:
 		err = platform.ErrInvalid
 	}

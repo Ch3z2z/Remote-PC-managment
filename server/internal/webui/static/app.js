@@ -1,6 +1,6 @@
 'use strict';
 const $=s=>document.querySelector(s), E=(tag,attrs={},...children)=>{const n=document.createElement(tag);for(const [k,v] of Object.entries(attrs)){if(k==='class')n.className=v;else if(k==='on')Object.entries(v).forEach(([ev,fn])=>n.addEventListener(ev,fn));else if(k==='checked')n.checked=v;else if(v!==undefined&&v!==false)n.setAttribute(k,v===true?'':v)}for(const c of children.flat(Infinity))if(c!==null&&c!==undefined)n.append(c instanceof Node?c:document.createTextNode(String(c)));return n};
-const pages=[['overview','◫','Обзор'],['agents','▣','Рабочие станции'],['groups','▦','Группы'],['jobs','◷','Задания'],['templates','▤','Шаблоны'],['alerts','◇','Оповещения'],['applications','▧','Программы','admin'],['files','▱','Файлы','admin'],['maintenance','▤','Обновления','admin'],['users','♙','Пользователи','admin'],['audit','≡','Журнал аудита','admin']];
+const pages=[['overview','◫','Обзор'],['agents','▣','Рабочие станции'],['groups','▦','Группы'],['jobs','◷','Задания'],['templates','▤','Шаблоны'],['alerts','◇','Оповещения'],['applications','▧','Программы','admin'],['files','▱','Файлы','admin'],['users','♙','Пользователи','admin'],['audit','≡','Журнал аудита','admin']];
 const pagePath = id => id === 'overview' ? '/' : '/' + id;
 const kinds={collect_telemetry:'Сбор телеметрии',health_check:'Проверка состояния',inventory_summary:'Инвентаризация ПО'}, states={online:'В сети',offline:'Не в сети',queued:'В очереди',leased:'Получено',running:'Выполняется',succeeded:'Успешно',failed:'Ошибка',timed_out:'Тайм-аут',cancelled:'Отменено'};let me=null, page='overview', source=null, seq=0, timer=null, filter='', statusFilter='', eventFeed=[], toastTimer;
 const date=x=>x?new Date(x).toLocaleString('ru-RU'):'—', short=x=>String(x||'').slice(0,8), pct=x=>Number.isFinite(x)?x.toFixed(1)+'%':'—', admin=()=>me?.role==='admin', operator=()=>['admin','operator'].includes(me?.role);
@@ -60,7 +60,7 @@ function showLocation() {
 
 window.addEventListener('popstate', showLocation);
 function connect(){source?.close();source=new EventSource('/api/v1/events');const indicator=$('#connection');source.onopen=()=>{indicator.className='connection live';indicator.replaceChildren(E('i'),' В реальном времени');schedule()};source.onerror=()=>{indicator.className='connection';indicator.replaceChildren(E('i'),' Переподключение');api('/auth/me').catch(()=>{});};source.addEventListener('resync',schedule);source.onmessage=ev=>{try{const x=JSON.parse(ev.data);if(x.type!=='telemetry.updated'){eventFeed.unshift(x);eventFeed=eventFeed.slice(0,30)}if((page==='agents'||page==='overview')||x.type.startsWith('job.')&&page==='jobs'||x.type.startsWith('alert.')&&page==='alerts'||x.type.startsWith('group.')&&page==='groups')schedule()}catch{}}}
-function schedule(){if(timer)return;timer=setTimeout(()=>{timer=null;if(me&&!$('#modal').open)render(true)},2000)}
+function schedule(){if(timer)return;timer=setTimeout(()=>{timer=null;if(me&&page!=='files'&&!$('#modal').open)render(true)},2000)}
 async function render(quiet=false){const token=++seq,p=page;const content=$('#content');if(!quiet)content.replaceChildren(empty('Загрузка…'));try{const n=await views[p]();if(token===seq){content.replaceChildren(n);$('#notice').hidden=true}}catch(e){if(token===seq){$('#notice').textContent=e.message;$('#notice').hidden=false;if(!quiet)content.replaceChildren(empty('Не удалось загрузить данные'))}}}
 const views={};
 views.overview=async()=>{const [o,a,j]=await Promise.all([api('/overview'),api('/agents/'),api('/jobs')]);const online=a.filter(x=>x.status==='online').length;return E('div',{},E('div',{class:'grid'},metric('Рабочие станции',o.agents,`${online} в сети среди загруженных`,'▣'),metric('Задания в очереди',o.queued,`${o.running} выполняются`,'◷'),metric('Успешные операции',o.succeeded,`${o.failed} ошибок`,'✓'),metric('Оповещения',o.alerts,'Требуют внимания','◇')),E('div',{class:'two'},panel('Состояние инфраструктуры',E('p',{},`${online} / ${a.length} доступно`),E('progress',{value:online,max:Math.max(a.length,1),'aria-label':'Доступные станции'}),table(['Станция','Статус','Последний контакт'],a.slice(0,7).map(x=>[link(x.hostname,()=>agentDetails(x.id)),badge(x.status),date(x.last_seen)]))),panel('Лента событий',eventFeed.length?E('div',{},eventFeed.slice(0,8).map(x=>E('div',{class:'event'},E('strong',{},x.type),E('div',{class:'muted'},short(x.id),' · ',date(x.at))))):empty('Новые события появятся здесь'))),panel('Последние задания',table(['Задание','Создано','Запуск'],j.slice(0,8).map(x=>[link(kinds[x.kind]||x.kind,()=>jobDetails(x.id)),date(x.created_at),date(x.run_at)]))))};
@@ -133,23 +133,77 @@ views.templates=async()=>{const t=await api('/templates');return E('div',{},tool
 views.alerts=async()=>{const a=await api('/alerts');return panel('История пороговых оповещений',table(['Станция','Метрика','Значение / порог','Время','Статус'],a.map(x=>[link(x.hostname,()=>agentDetails(x.agent_id)),x.metric.toUpperCase(),pct(x.value)+' / '+pct(x.threshold),date(x.created_at),x.acknowledged_at?'Принято '+date(x.acknowledged_at):operator()?button('Принять',async()=>{await api('/alerts/'+x.id+'/ack','POST',{});render()}):'Новое']))) };
 views.users=async()=>{const u=await api('/users');return E('div',{},toolbar(E('span',{class:'spacer'}),button('Добавить пользователя',()=>modal('Новый пользователь',form([field('Имя','username','text','',{required:true}),field('Пароль (14–72 символа ASCII)','password','password','',{required:true,minlength:14,maxlength:72}),selectField('Роль','role',[['viewer','Наблюдатель'],['operator','Оператор'],['admin','Администратор']])],f=>api('/users','POST',Object.fromEntries(f)))),'primary')),panel('Пользователи и роли',table(['Имя','Роль','Статус','Действия'],u.map(x=>[x.username,x.role,badge(x.active?'online':'offline'),x.active&&x.id!==me.id?button('Отключить',async()=>{if(confirm('Отключить пользователя?')){await api('/users/'+x.id,'DELETE');render()}},'danger'):null]))))};
 views.audit=async()=>{const a=await api('/audit');return panel('Последние 200 действий',table(['Время','Пользователь / агент','Действие','Объект'],a.map(x=>[date(x.created_at),x.username||short(x.actor),x.action,x.target])))};
-// Maintenance imports live only in browser memory; discard them at logout.
-let filePanes=[null,null], fileLocations=['',''], auditReports=[];
-function clearMaintenance(){filePanes=[null,null];fileLocations=['',''];auditReports=[];}
-async function readMaintenanceJSON(file){if(!file||file.size>4*1024*1024)throw Error('Максимальный размер JSON — 4 МиБ');return JSON.parse((await file.text()).replace(/^\uFEFF/,''));}
-function pickFile(inputLabel,attributes,read){const input=E('input',{type:'file',...attributes});input.addEventListener('change',async()=>{input.disabled=true;const actor=me?.id;try{const result=await read(input.files);if(me?.id!==actor||!admin())return;return result}catch(e){notify(e.message)}finally{input.value='';input.disabled=false}});return E('label',{class:'maintenance-picker'},inputLabel,input)}
+// No imported snapshots: each directory is requested live from the selected agent.
+let filePanes=[{},{}];
+function clearMaintenance(){filePanes=[{},{}];}
 function humanSize(n){if(n<1024)return n+' Б';if(n<1048576)return (n/1024).toFixed(1)+' КиБ';if(n<1073741824)return (n/1048576).toFixed(1)+' МиБ';return (n/1073741824).toFixed(1)+' ГиБ'}
 views.files=async()=>{
   if(!admin())return empty('Требуются права администратора');
+  const actor=me.id,[agents,groups]=await Promise.all([api('/agents/'),api('/groups')]);
+  const live=()=>admin()&&me?.id===actor&&page==='files';
   function pane(i){
-    const body=E('div',{class:'file-body'}),label=E('div',{class:'file-path'}),search=E('input',{placeholder:'Поиск в текущей папке','aria-label':'Поиск файлов'}),sort=E('select',{'aria-label':'Сортировка'},[['name','Имя'],['size','Размер'],['date','Дата']].map(([value,t])=>E('option',{value},t)));
-    function draw(){const snap=filePanes[i],path=fileLocations[i];label.textContent=snap?snap.label+' / '+path:'Каталог не выбран';if(!snap){body.replaceChildren(empty('Выберите папку или импортируйте снимок JSON'));return;}const items=maintenanceData.children(snap,path,search.value,sort.value);const rows=items.map(e=>{const name=e.path.split('/').at(-1);return [e.directory?link('▸ '+name,()=>{fileLocations[i]=e.path;search.value='';draw()}):E('span',{title:name},name),e.directory?'Каталог':humanSize(e.size),date(e.modified)]});if(path)rows.unshift([link('↰ ..',()=>{fileLocations[i]=path.split('/').slice(0,-1).join('/');search.value='';draw()}),'','']);body.replaceChildren(E('p',{class:'muted'},'Снимок: '+date(snap.created)+(snap.truncated?' · Ограничен по количеству записей':'')),table(['Имя','Размер','Изменён'],rows),E('small',{},items.length+' записей в папке'));}
-    function set(snap){filePanes[i]=snap;fileLocations[i]='';search.value='';draw()}
-    const actor=me?.id;
+    const state=filePanes[i],view=Symbol('file-pane');state.view=view;
+    const body=E('div',{class:'file-body'}),label=E('div',{class:'file-path'}),search=E('input',{placeholder:'Поиск','aria-label':'Поиск файлов'}),sort=E('select',{'aria-label':'Сортировка'},[['name','Имя'],['size','Размер'],['date','Дата']].map(([value,t])=>E('option',{value},t)));
+    const group=E('select',{'aria-label':'Группа'},E('option',{value:''},'Все станции'),groups.map(g=>E('option',{value:g.id},g.name)));
+    const station=E('select',{'aria-label':'Станция'}),status=E('p',{class:'muted',role:'status'}),drop=E('div',{class:'file-drop',tabindex:'0',hidden:true},'Перетащите .txt (UTF-8, до 32 КиБ) в эту папку');
+    const picker=E('input',{type:'file',accept:'.txt,text/plain',multiple:true,'aria-label':'Отправить текстовые файлы',disabled:true});
+    let generation=0,selection=0,copying=false,ready=false,entries=[],truncated=false,uploadAllowed=false;
+    function active(){return live()&&filePanes[i]===state&&state.view===view;}
+    function controls(){group.disabled=copying;station.disabled=copying;picker.disabled=!ready||!uploadAllowed||copying;drop.hidden=!ready||!uploadAllowed;drop.classList.toggle('busy',copying);}
+    function pathLabel(){label.textContent=state.agent?(agents.find(a=>a.id===state.agent)?.hostname||'Станция')+' / StationShare'+(state.path?'/'+state.path:''):'Выберите группу и рабочую станцию';}
+    function draw(){
+      pathLabel();controls();
+      if(!ready)return;
+      const items=maintenanceData.filterEntries(entries,search.value,sort.value);
+      const rows=items.map(e=>[e.directory?link('▸ '+e.name,async()=>{if(copying)return;state.path=[state.path,e.name].filter(Boolean).join('/');search.value='';await refresh()}):E('span',{title:e.name},e.name),e.directory?'Каталог':humanSize(e.size),date(e.modified)]);
+      if(state.path)rows.unshift([link('↰ ..',async()=>{if(copying)return;state.path=state.path.split('/').slice(0,-1).join('/');search.value='';await refresh()}),'','']);
+      body.replaceChildren(table(['Имя','Размер','Изменён'],rows),E('small',{},items.length+' записей'+(truncated?' · показаны первые 200 записей каталога':'')));
+    }
+    async function refresh(){
+      if(copying)return;const token=++generation,id=state.agent,path=state.path||'';
+      ready=false;uploadAllowed=false;entries=[];pathLabel();controls();
+      if(!id){body.replaceChildren(empty('Выберите рабочую станцию'));status.textContent='Доступ к StationShare должен быть разрешён на самой станции.';return;}
+      body.replaceChildren(empty('Запрос каталога у агента…'));status.textContent='Ожидание ответа по WebSocket.';
+      try{
+        const data=await api('/agents/'+encodeURIComponent(id)+'/share/list','POST',{path});
+        if(!active()||token!==generation)return;
+        entries=maintenanceData.liveEntries(data.entries||[]);truncated=!!data.truncated;uploadAllowed=data.upload_allowed===true;ready=true;status.textContent='Получено от агента '+date(new Date())+'. '+(uploadAllowed?'Приём текстовых файлов разрешён.':'Только просмотр: локальная загрузка отключена.');draw();
+      }catch(e){if(!active()||token!==generation)return;body.replaceChildren(empty(e.message));status.textContent='Не удалось получить каталог. Проверьте подключение и локальное разрешение.';controls();}
+    }
+    async function loadStations(reset=false){
+      if(copying)return;const token=++selection,gid=group.value;state.group=gid;
+      if(reset){generation++;state.agent='';state.path='';ready=false;entries=[];station.replaceChildren(E('option',{value:''},'Загрузка станций…'));await refresh()}
+      const members=gid?await api('/groups/'+encodeURIComponent(gid)+'/members'):null;
+      if(!active()||token!==selection)return;
+      const list=maintenanceData.filterAgents(agents,members);
+      station.replaceChildren(E('option',{value:''},'Выберите станцию'),...list.map(a=>E('option',{value:a.id},a.hostname+' · '+(states[a.status]||a.status))));
+      if(!list.some(a=>a.id===state.agent)){state.agent='';state.path='';}
+      station.value=state.agent||'';await refresh();
+    }
+    group.value=groups.some(g=>g.id===state.group)?state.group:'';
+    group.addEventListener('change',()=>loadStations(true).catch(e=>notify(e.message)));
+    station.addEventListener('change',()=>{if(copying)return;state.agent=station.value;state.path='';search.value='';refresh()});
     search.addEventListener('input',draw);sort.addEventListener('change',draw);
-    draw();return panel(i===0?'Левая панель':'Правая панель',E('div',{class:'maintenance-picks'},pickFile('Импорт снимка JSON',{accept:'.json,application/json'},async files=>{const snap=maintenanceData.snapshot(await readMaintenanceJSON(files[0]));if(admin()&&me?.id===actor)set(snap)}),pickFile('Каталог этого компьютера',{webkitdirectory:true,multiple:true},files=>{if(admin()&&me?.id===actor)set(maintenanceData.fromFiles(files))})),E('div',{class:'actions'},button('Корень',()=>{fileLocations[i]='';search.value='';draw()}),button('Очистить',()=>{filePanes[i]=null;fileLocations[i]='';draw()})),label,E('div',{class:'file-controls'},search,sort),body);
+    async function copyFiles(files){
+      if(!active()||!ready||!uploadAllowed||copying||!files.length)return;
+      if(files.length>5)throw Error('Не более пяти текстовых файлов за операцию');
+      const id=state.agent,path=state.path||'',dest=label.textContent,prepared=[];
+      // Preflight all files; do not silently decode invalid UTF-8 or retry an uncertain upload.
+      for(const file of files){if(!maintenanceData.validUpload(file.name,file.size))throw Error('Разрешены только .txt до 32 КиБ: '+file.name);const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(await file.arrayBuffer());if(!maintenanceData.validText(text))throw Error('Файл должен содержать обычный текст UTF-8');prepared.push({name:file.name,text});}
+      if(!active()||!ready||!uploadAllowed||copying||state.agent!==id||(state.path||'')!==path)return;
+      if(!confirm('Отправить '+prepared.length+' текстовых файл(ов) в '+dest+'? Существующие файлы не будут заменены.'))return;
+      copying=true;controls();let done=0;
+      try{for(const file of prepared){if(!active())break;const result=await api('/agents/'+encodeURIComponent(id)+'/share/upload','POST',{path,...file});if(!result.stored)throw Error('Станция не подтвердила запись');done++;status.textContent='Отправлено: '+done+' / '+prepared.length;}notify('Станция подтвердила запись: '+done+' файл(ов)');}
+      catch(e){notify('Подтверждено: '+done+'. '+e.message)}finally{copying=false;if(active()){controls();await refresh()}}
+    }
+    drop.addEventListener('dragover',e=>{e.preventDefault();if(ready&&uploadAllowed&&!copying)drop.classList.add('drag-over')});
+    drop.addEventListener('dragleave',()=>drop.classList.remove('drag-over'));
+    drop.addEventListener('drop',e=>{e.preventDefault();drop.classList.remove('drag-over');copyFiles([...e.dataTransfer.files]).catch(x=>notify(x.message))});
+    picker.addEventListener('change',async()=>{try{await copyFiles([...picker.files])}catch(e){notify(e.message)}finally{picker.value=''}});
+    loadStations().catch(e=>notify(e.message));
+    return panel(i===0?'Левая панель':'Правая панель',E('div',{class:'file-controls'},group,station),E('div',{class:'actions'},button('Корень',async()=>{if(copying)return;state.path='';search.value='';await refresh()}),button('Обновить папку',refresh),button('Очистить',()=>{if(copying)return;state.agent='';state.path='';station.value='';refresh()})),label,status,E('div',{class:'file-controls'},search,sort),body,drop,E('label',{class:'maintenance-picker'},'Выбрать файлы',picker));
   }
-  return E('div',{},panel('Двухпанельный обозреватель',E('p',{},'Импортируйте снимки каталогов со станций или выберите локальную папку. Видны только имена, размеры и даты. Это не подключение к удалённой файловой системе; содержимое файлов не передаётся.')),E('div',{class:'file-panels'},pane(0),pane(1)));
+  return E('div',{},panel('Двухпанельный обозреватель',E('p',{},'Выберите группу и станцию. Каталог запрашивается у агента в реальном времени. Корень — локально разрешённая папка StationShare, не корень диска. Доступны метаданные и загрузка небольших текстовых файлов при отдельном локальном разрешении.')),E('div',{class:'file-panels'},pane(0),pane(1)));
 };
 views.applications=async()=>{
   if(!admin())return empty('Требуются права администратора');
@@ -157,10 +211,4 @@ views.applications=async()=>{
   let request=0;async function load(){const token=++request,id=select.value;if(!id){body.replaceChildren(empty('Нет станций'));return;}body.replaceChildren(empty('Загрузка…'));try{const inv=await api('/agents/'+encodeURIComponent(id)+'/inventory');if(token!==request)return;const items=Array.isArray(inv?.result?.items)?inv.result.items:[];const search=E('input',{placeholder:'Поиск установленного ПО','aria-label':'Поиск ПО'}),list=E('div');function draw(){list.replaceChildren(table(['Программа'],items.filter(x=>String(x).toLocaleLowerCase().includes(search.value.toLocaleLowerCase())).map(x=>[String(x)])))}search.addEventListener('input',draw);draw();body.replaceChildren(E('p',{class:'muted'},'Инвентаризация: '+date(inv?.at)),button('Запросить инвентаризацию',()=>jobForm([id],[],'inventory_summary'),'primary'),search,list);}catch(e){if(token===request)body.replaceChildren(empty(e.message));}}
   select.addEventListener('change',load);await load();return E('div',{},panel('Установленное программное обеспечение',select,body),panel('Локальное управление программами',E('p',{},'station-local apps — отдельная интерактивная утилита на рабочей станции. Запуск разрешён только по локальному списку, закрытие — только для процессов, запущенных этой сессией, после подтверждения. Удалённых кнопок запуска и завершения произвольных процессов нет.'),E('pre',{class:'result'},'station-local apps -catalog apps.json\nlist\nopen editor\nclose editor')));
 };
-views.maintenance=async()=>{
-  if(!admin())return empty('Требуются права администратора');
-  const body=E('div');function draw(){body.replaceChildren(table(['Пакет','SHA-256','Проверен локально','Статус'],auditReports.map(r=>[r.id,E('code',{title:r.sha256},r.sha256),date(r.checked_at),'Хеш совпал (по импортированному отчёту)'])))}draw();const actor=me?.id;
-  return E('div',{},panel('Проверка обновлений',E('p',{},'Импортируйте JSON из patchcheck. Отчёт не подписан и не подтверждён сервером; совпадение хеша не подтверждает издателя. Проверка Authenticode и установка выполняются локально штатными средствами.'),pickFile('Отчёт patchcheck',{accept:'.json,application/json'},async files=>{const report=maintenanceData.audit(await readMaintenanceJSON(files[0]));if(!admin()||me?.id!==actor)return;if(auditReports.length>=100)throw Error('Не более 100 отчётов за сессию');auditReports=[report,...auditReports];draw()}),button('Очистить список',()=>{auditReports=[];draw()}),body));
-};
-
 start();

@@ -1,4 +1,4 @@
-// Station diagnostic agent: explicit enrollment, fixed read-only operations, no shell or file transfer endpoint.
+// Station agent: explicit enrollment, fixed diagnostics, opt-in shared directory; no remote shell.
 package main
 
 import (
@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"rmm.local/server/internal/diagnostics"
+	"rmm.local/server/internal/share"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -256,6 +257,22 @@ func run(ctx context.Context) error {
 			}
 		}
 	}()
+	var shareTick <-chan time.Time
+	var localShare *share.Local
+	if os.Getenv("RMM_SHARE_FILES") == "1" {
+		home, err := os.UserHomeDir()
+		if err == nil {
+			localShare, err = share.OpenLocal(filepath.Join(home, "StationShare"), os.Getenv("RMM_SHARE_UPLOAD") == "1")
+		}
+		if err != nil {
+			log.Print("StationShare недоступна; проверьте локальную папку и разрешения")
+		} else {
+			ticker := time.NewTicker(3 * time.Second)
+			defer ticker.Stop()
+			shareTick = ticker.C
+			log.Print("StationShare разрешена локально; загрузка .txt: ", os.Getenv("RMM_SHARE_UPLOAD") == "1")
+		}
+	}
 	jobs := time.NewTicker(10 * time.Second)
 	defer jobs.Stop()
 	defer wg.Wait()
@@ -263,6 +280,10 @@ func run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-shareTick:
+			if err := c.sharePoll(ctx, localShare); err != nil && ctx.Err() == nil {
+				log.Print("StationShare: ", err)
+			}
 		case <-jobs.C:
 			if err := c.job(ctx); err != nil && ctx.Err() == nil {
 				log.Print(err)

@@ -22,7 +22,7 @@ func Handler() http.Handler {
 		}
 		path := strings.TrimSuffix(r.URL.Path, "/")
 		switch path {
-		case "", "/agents", "/groups", "/jobs", "/templates", "/alerts", "/users", "/audit", "/applications", "/files", "/maintenance":
+		case "", "/agents", "/groups", "/jobs", "/templates", "/alerts", "/users", "/audit", "/applications", "/files":
 		default:
 			http.NotFound(w, r)
 			return

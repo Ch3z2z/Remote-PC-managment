@@ -1,0 +1,76 @@
+package httpapi
+
+import (
+	"errors"
+	"net/http"
+	"rmm.local/server/internal/auth"
+	"rmm.local/server/internal/share"
+)
+
+func (a API) shareRoutes(m *http.ServeMux) {
+	for _, op := range []string{"list", "upload"} {
+		m.HandleFunc("POST /api/v1/agents/{id}/share/"+op, a.user("admin", func(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
+			var input struct {
+				Path string `json:"path"`
+				Name string `json:"name"`
+				Text string `json:"text"`
+			}
+			if !decode(w, r, &input) {
+				return
+			}
+			q := share.Request{Op: op, Path: input.Path, Name: input.Name, Text: input.Text}
+			if q.Validate() != nil {
+				write(w, 400, map[string]string{"error": "Недопустимый путь или файл; поддерживаются только текстовые .txt до 32 КиБ"})
+				return
+			}
+			ctx := r.Context()
+			id := r.PathValue("id")
+			agent, e := a.Agents.Get(ctx, id)
+			if e != nil {
+				fail(w, e)
+				return
+			}
+			if agent.Version < 2 || agent.Status != "online" {
+				write(w, 409, map[string]string{"error": "Станция недоступна или требует обновления агента"})
+				return
+			}
+			// Record the authorized request before exposing it to the agent. Do not log contents.
+			target := id + "/" + q.Path
+			if op == "upload" {
+				target += "/" + q.Name
+			}
+			if _, e = a.Auth.DB.Exec(ctx, `INSERT INTO audit_log(actor,action,target) VALUES($1,$2,$3)`, c.Subject, "share."+op+".requested", target); e != nil {
+				fail(w, e)
+				return
+			}
+			v, e := a.Share.Submit(ctx, id, q)
+			if errors.Is(e, share.ErrBusy) {
+				write(w, 409, map[string]string{"error": "Станция уже обрабатывает запрос; повторите позже"})
+				return
+			}
+			if errors.Is(e, share.ErrExpired) {
+				write(w, 504, map[string]string{"error": "Нет ответа станции. Проверьте локальное разрешение StationShare; перед повторной загрузкой обновите список файлов."})
+				return
+			}
+			if e != nil {
+				fail(w, e)
+				return
+			}
+			if v.Error != "" {
+				msg := map[string]string{"disabled": "Локальная загрузка отключена", "unavailable": "Каталог недоступен", "exists": "Файл уже существует", "expired": "Время запроса истекло", "invalid": "Недопустимый запрос"}[v.Error]
+				write(w, 409, map[string]string{"error": msg})
+				return
+			}
+			if _, e = a.Auth.DB.Exec(ctx, `INSERT INTO audit_log(actor,action,target) VALUES($1,$2,$3)`, c.Subject, "share."+op+".completed", target); e != nil {
+				fail(w, e)
+				return
+			}
+			if v.Entries == nil {
+				v.Entries = []share.Entry{}
+			}
+			// The server-generated request ID is not a browser capability.
+			v.ID = ""
+			write(w, 200, v)
+		}))
+	}
+}

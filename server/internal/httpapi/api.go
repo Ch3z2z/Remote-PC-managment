@@ -20,6 +20,7 @@ import (
 	"rmm.local/server/internal/groups"
 	"rmm.local/server/internal/jobs"
 	"rmm.local/server/internal/platform"
+	"rmm.local/server/internal/share"
 	"rmm.local/server/internal/telemetry"
 	"rmm.local/server/internal/webui"
 	"strconv"
@@ -39,6 +40,7 @@ type API struct {
 	Config        config.Config
 	AgentCA       *agentpki.Authority
 	AgentBinaries string
+	Share         *share.Broker
 }
 type handler func(http.ResponseWriter, *http.Request, *auth.Claims)
 
@@ -186,6 +188,9 @@ func (a API) agent(h func(http.ResponseWriter, *http.Request, string, int)) http
 	}
 }
 func (a API) Routes() http.Handler {
+	if a.Share == nil {
+		a.Share = share.NewBroker()
+	}
 	m := http.NewServeMux()
 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
 	m.HandleFunc("GET /readyz", platform.Ready(a.Auth.DB, a.Redis))
@@ -300,6 +305,7 @@ func (a API) Routes() http.Handler {
 	m.HandleFunc("GET /api/v1/events", a.user("viewer", a.sse))
 	m.HandleFunc("GET /ws/agent", a.ws)
 	a.extraRoutes(m)
+	a.shareRoutes(m)
 	m.Handle("GET /", webui.Handler())
 	return a.security(a.instrument(m))
 }
