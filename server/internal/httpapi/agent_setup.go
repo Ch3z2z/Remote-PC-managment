@@ -167,7 +167,7 @@ func writeAgentBundle(output io.Writer, binary io.Reader, binaryName string, con
 	if err != nil {
 		return err
 	}
-	start := "Запустите station-agent.exe."
+	start := "Запустите station-agent.exe. Нажмите значок Station Agent в области уведомлений Windows, чтобы открыть журнал. Для остановки агента выберите «Выход» в меню значка."
 	if binaryName == "station-agent" {
 		start = "Откройте терминал в этой папке и выполните ./station-agent. Если файл не запускается, выполните chmod +x station-agent."
 	}

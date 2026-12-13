@@ -14,7 +14,7 @@ jobs:
         working-directory: server
       - run: go vet ./... && go test -race ./... && go build ./cmd/...
         working-directory: server
-      - run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o /tmp/station-agent.exe ./cmd/agent
+      - run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-H=windowsgui" -o /tmp/station-agent.exe ./cmd/agent
         working-directory: server
       - run: node --check server/internal/webui/static/app.js
       - run: python3 scripts/init-env.py && python3 scripts/check-env.py
@@ -32,3 +32,14 @@ jobs:
         run: docker compose logs --no-color
       - if: always()
         run: docker compose down -v
+
+  windows-agent:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: server/go.sum
+      - run: go test ./cmd/agent
+        working-directory: server

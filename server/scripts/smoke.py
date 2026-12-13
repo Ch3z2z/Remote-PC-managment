@@ -74,7 +74,13 @@ def main():
                 assert (archive.getinfo(filename).external_attr >> 16) & 0o111
                 assert (archive.getinfo("station-agent.json").external_attr >> 16) & 0o777 == 0o600
                 with archive.open(filename) as executable:
-                    assert executable.read(len(magic)) == magic
+                    header = executable.read(512)
+                    assert header.startswith(magic)
+                    if target == "windows-amd64":
+                        offset = int.from_bytes(header[0x3C:0x40], "little")
+                        assert header[offset:offset+4] == b"PE\x00\x00"
+                        subsystem = offset + 24 + 68
+                        assert int.from_bytes(header[subsystem:subsystem+2], "little") == 2  # Windows GUI
                 config = json.loads(archive.read("station-agent.json"))
                 assert config["server_url"] == ORIGIN
                 assert len(config["enrollment_token"]) == 64

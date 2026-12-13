@@ -119,7 +119,11 @@ func (c *client) job(ctx context.Context) error {
 		state = "failed"
 		result = map[string]string{"error": "result exceeded size limit"}
 	}
-	return update(state, result)
+	if err := update(state, result); err != nil {
+		return err
+	}
+	log.Printf("job %s: %s", l.Kind, state)
+	return nil
 }
 func run(ctx context.Context) error {
 	config, e := loadAgentConfig()
@@ -230,12 +234,19 @@ func run(ctx context.Context) error {
 		defer wg.Done()
 		heart := time.NewTicker(30 * time.Second)
 		defer heart.Stop()
+		connected := false
 		for {
 			if err := c.renewCertificate(ctx, path); err != nil && ctx.Err() == nil {
 				log.Print("certificate renewal: ", err)
 			}
-			if err := c.heartbeat(ctx); err != nil && ctx.Err() == nil {
-				log.Print(err)
+			if err := c.heartbeat(ctx); err != nil {
+				connected = false
+				if ctx.Err() == nil {
+					log.Print(err)
+				}
+			} else if !connected {
+				connected = true
+				log.Print("connected to ", c.base)
 			}
 			select {
 			case <-ctx.Done():
@@ -261,7 +272,7 @@ func run(ctx context.Context) error {
 func main() {
 	ctx, c := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer c()
-	if e := run(ctx); e != nil {
+	if e := launchAgent(ctx); e != nil {
 		log.Fatal(e)
 	}
 }
