@@ -1,0 +1,34 @@
+name: Station CI
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: server/go.sum
+      - run: go mod tidy -diff
+        working-directory: server
+      - run: go vet ./... && go test -race ./... && go build ./cmd/...
+        working-directory: server
+      - run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o /tmp/station-agent.exe ./cmd/agent
+        working-directory: server
+      - run: node --check server/internal/webui/static/app.js
+      - run: python3 scripts/init-env.py && python3 scripts/check-env.py
+        working-directory: server
+      - run: docker compose config --quiet && docker compose up --build -d
+      - name: Integration smoke test
+        working-directory: server
+        run: |
+          curl --retry 30 --retry-connrefused --retry-all-errors --retry-delay 2 -fsS http://localhost:8080/readyz
+          set -a
+          . ./.env
+          set +a
+          python3 scripts/smoke.py
+      - if: failure()
+        run: docker compose logs --no-color
+      - if: always()
+        run: docker compose down -v

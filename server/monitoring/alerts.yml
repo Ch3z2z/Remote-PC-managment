@@ -1,0 +1,23 @@
+groups:
+  - name: rmm
+    rules:
+      - alert: RMMUnavailable
+        expr: up{job="rmm"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations: {summary: 'RMM backend is not reachable'}
+      - alert: RMMDependencyDown
+        expr: rmm_dependency_up == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations: {summary: 'PostgreSQL or Redis unavailable'}
+      - alert: RMMHighErrorRate
+        expr: sum(rate(rmm_http_requests_total{status=~"5.."}[5m])) / clamp_min(sum(rate(rmm_http_requests_total[5m])), 0.01) > 0.05
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: 'HTTP 5xx share exceeds 5%'}
+      - alert: RMMJobBacklog
+        expr: rmm_job_targets{state="queued"} > 1000
+        for: 10m
+        labels: {severity: warning}
+        annotations: {summary: 'Job queue exceeds 1000 (includes scheduled jobs)'}

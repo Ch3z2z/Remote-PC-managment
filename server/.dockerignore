@@ -1,0 +1,11 @@
+.env
+.git
+certs
+*.zip
+backups
+.env.*
+
+server
+agent
+station-agent*
+releasectl

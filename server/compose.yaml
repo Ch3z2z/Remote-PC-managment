@@ -1,0 +1,130 @@
+name: station-rmm
+services:
+  proxy:
+    image: caddy:2-alpine
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+      ACME_EMAIL: ${ACME_EMAIL:-admin@example.invalid}
+    ports:
+      - target: 80
+        published: '${WEB_HTTP_PORT:-8080}'
+        host_ip: '${WEB_BIND:-127.0.0.1}'
+      - target: 443
+        published: '${WEB_HTTPS_PORT:-8443}'
+        host_ip: '${WEB_BIND:-127.0.0.1}'
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddydata:/data
+      - caddyconfig:/config
+    networks:
+      app:
+        ipv4_address: ${PROXY_IP:-10.197.29.2}
+      edge: {}
+    depends_on:
+      - backend
+    restart: unless-stopped
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-rmm_go}
+      POSTGRES_USER: ${POSTGRES_USER:-rmm}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [app]
+    restart: unless-stopped
+  redis:
+    image: redis:7.4-alpine
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD}
+      REDIS_MAXMEMORY: ${REDIS_MAXMEMORY:-256mb}
+    command: [sh, -c, 'exec redis-server --appendonly yes --appendfsync always --maxmemory "$$REDIS_MAXMEMORY" --maxmemory-policy noeviction --requirepass "$$REDIS_PASSWORD"']
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: [CMD-SHELL, 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep PONG']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [app]
+    restart: unless-stopped
+  backend:
+    build: .
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-rmm}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-rmm_go}?sslmode=disable
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET}
+      ADMIN_USER: ${ADMIN_USER:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD}
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8080}
+      TRUSTED_PROXY_IP: ${PROXY_IP:-10.197.29.2}
+      HTTP_ADDR: ':8080'
+      METRICS_ADDR: ':9091'
+      JWT_MINUTES: ${JWT_MINUTES:-60}
+      HEARTBEAT_SECONDS: ${HEARTBEAT_SECONDS:-90}
+      TELEMETRY_CACHE_SECONDS: ${TELEMETRY_CACHE_SECONDS:-300}
+      TELEMETRY_RETENTION_DAYS: ${TELEMETRY_RETENTION_DAYS:-30}
+      ALERT_CPU_PERCENT: ${ALERT_CPU_PERCENT:-90}
+      ALERT_RAM_PERCENT: ${ALERT_RAM_PERCENT:-90}
+      USER_RATE_PER_MINUTE: ${USER_RATE_PER_MINUTE:-240}
+      AGENT_RATE_PER_MINUTE: ${AGENT_RATE_PER_MINUTE:-120}
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    networks: [app]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+  prometheus:
+    image: prom/prometheus:v3.3.0
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheusdata:/prometheus
+    command: ['--config.file=/etc/prometheus/prometheus.yml','--storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-15d}']
+    ports:
+      - target: 9090
+        published: '${PROMETHEUS_PORT:-9090}'
+        host_ip: '${MONITOR_BIND:-127.0.0.1}'
+    networks: [app, monitor]
+    restart: unless-stopped
+  grafana:
+    image: grafana/grafana:11.6.1
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: 'false'
+      GF_AUTH_ANONYMOUS_ENABLED: 'false'
+    volumes:
+      - grafanadata:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - target: 3000
+        published: '${GRAFANA_PORT:-3000}'
+        host_ip: '${MONITOR_BIND:-127.0.0.1}'
+    networks: [monitor]
+    restart: unless-stopped
+networks:
+  app:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${RMM_SUBNET:-10.197.29.0/28}
+          ip_range: ${RMM_IP_RANGE:-10.197.29.8/29}
+  edge: {}
+  monitor: {}
+volumes:
+  pgdata:
+  redisdata:
+  prometheusdata:
+  grafanadata:
+  caddydata:
+  caddyconfig:

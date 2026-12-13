@@ -1,0 +1,211 @@
+// Station diagnostic agent: explicit enrollment, fixed read-only operations, no shell or file transfer endpoint.
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"rmm.local/server/internal/diagnostics"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+type identity struct {
+	ID    string `json:"agent_id"`
+	Token string `json:"token"`
+	URL   string `json:"url"`
+}
+type lease struct {
+	ID    string    `json:"target_id"`
+	Lease string    `json:"lease_id"`
+	Kind  string    `json:"kind"`
+	Until time.Time `json:"lease_until"`
+}
+type client struct {
+	base string
+	http *http.Client
+	id   identity
+}
+
+func (c *client) call(ctx context.Context, path string, body any, extra map[string]string, out any) error {
+	b, e := json.Marshal(body)
+	if e != nil {
+		return e
+	}
+	r, e := http.NewRequestWithContext(ctx, "POST", c.base+path, bytes.NewReader(b))
+	if e != nil {
+		return e
+	}
+	r.Header.Set("Content-Type", "application/json")
+	if c.id.ID != "" {
+		r.Header.Set("X-Agent-ID", c.id.ID)
+		r.Header.Set("X-Agent-Token", c.id.Token)
+	}
+	for k, v := range extra {
+		r.Header.Set(k, v)
+	}
+	resp, e := c.http.Do(r)
+	if e != nil {
+		return e
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("%s: HTTP %d", path, resp.StatusCode)
+	}
+	if out == nil {
+		_, e = io.Copy(io.Discard, io.LimitReader(resp.Body, 65536))
+		return e
+	}
+	return json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(out)
+}
+func (c *client) heartbeat(ctx context.Context) error {
+	s, e := diagnostics.Collect(ctx)
+	if e != nil {
+		return e
+	}
+	return c.call(ctx, "/api/v1/agents/"+c.id.ID+"/heartbeat", map[string]any{"sysinfo": s}, nil, nil)
+}
+func (c *client) job(ctx context.Context) error {
+	var l *lease
+	if e := c.call(ctx, "/api/v2/agent/jobs/claim", struct{}{}, nil, &l); e != nil || l == nil {
+		return e
+	}
+	p := "/api/v2/agent/jobs/" + l.ID + "/state"
+	update := func(state string, result any) error {
+		return c.call(ctx, p, map[string]any{"lease_id": l.Lease, "state": state, "result": result}, nil, nil)
+	}
+	if e := update("running", nil); e != nil {
+		return e
+	}
+	work, cancel := context.WithDeadline(ctx, l.Until.Add(-10*time.Second))
+	defer cancel()
+	var result any
+	var e error
+	switch l.Kind {
+	case "health_check":
+		result, e = diagnostics.Health(work)
+	case "inventory_summary":
+		result, e = diagnostics.Inventory(work)
+	case "collect_telemetry":
+		result, e = diagnostics.Collect(work)
+		if e == nil {
+			e = c.call(work, "/api/v1/agents/"+c.id.ID+"/heartbeat", map[string]any{"sysinfo": result}, nil, nil)
+		}
+	default:
+		e = errors.New("unsupported fixed operation")
+	}
+	state := "succeeded"
+	if e != nil {
+		state = "failed"
+		result = map[string]string{"error": e.Error()}
+	}
+	if b, _ := json.Marshal(result); len(b) > 60000 {
+		state = "failed"
+		result = map[string]string{"error": "result exceeded size limit"}
+	}
+	return update(state, result)
+}
+func run(ctx context.Context) error {
+	base := strings.TrimRight(os.Getenv("RMM_URL"), "/")
+	u, e := url.Parse(base)
+	if e != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("set RMM_URL to the server origin")
+	}
+	if u.Scheme != "https" && (u.Scheme != "http" || (u.Hostname() != "localhost" && u.Hostname() != "127.0.0.1" && u.Hostname() != "::1")) {
+		return errors.New("HTTPS required except loopback")
+	}
+	c := client{base: base, http: &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	path := os.Getenv("RMM_STATE")
+	if path == "" {
+		dir, e := os.UserConfigDir()
+		if e != nil {
+			return e
+		}
+		path = filepath.Join(dir, "station-agent", "identity.json")
+	}
+	b, e := os.ReadFile(path)
+	if e == nil {
+		if json.Unmarshal(b, &c.id) != nil || c.id.URL != base || c.id.ID == "" || c.id.Token == "" {
+			return errors.New("invalid identity or server mismatch; review state file")
+		}
+	} else if os.IsNotExist(e) {
+		enroll := os.Getenv("RMM_ENROLLMENT")
+		if len(enroll) != 64 {
+			return errors.New("set one-time RMM_ENROLLMENT for first run")
+		}
+		if e = os.MkdirAll(filepath.Dir(path), 0700); e != nil {
+			return e
+		}
+		f, e := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if e != nil {
+			return e
+		}
+		host, _ := os.Hostname()
+		e = c.call(ctx, "/api/v1/agents/register", map[string]any{"hostname": host, "protocol_version": 2, "os_info": map[string]any{"os": runtime.GOOS, "arch": runtime.GOARCH, "logical_cpus": runtime.NumCPU()}}, map[string]string{"X-Enrollment-Token": enroll}, &c.id)
+		if e == nil {
+			c.id.URL = base
+			e = json.NewEncoder(f).Encode(c.id)
+			if e == nil {
+				e = f.Sync()
+			}
+		}
+		f.Close()
+		if e != nil {
+			os.Remove(path)
+			return e
+		}
+		os.Unsetenv("RMM_ENROLLMENT")
+		log.Print("agent enrolled")
+	} else {
+		return e
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		heart := time.NewTicker(30 * time.Second)
+		defer heart.Stop()
+		for {
+			if err := c.heartbeat(ctx); err != nil && ctx.Err() == nil {
+				log.Print(err)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-heart.C:
+			}
+		}
+	}()
+	jobs := time.NewTicker(10 * time.Second)
+	defer jobs.Stop()
+	defer wg.Wait()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-jobs.C:
+			if err := c.job(ctx); err != nil && ctx.Err() == nil {
+				log.Print(err)
+			}
+		}
+	}
+}
+func main() {
+	ctx, c := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer c()
+	if e := run(ctx); e != nil {
+		log.Fatal(e)
+	}
+}

@@ -1,0 +1,12 @@
+.env
+certs/
+/rmm
+/server
+*.zip
+__pycache__/
+/backups/
+*.exe
+/agent
+/releasectl
+/station-agent
+/release.private
