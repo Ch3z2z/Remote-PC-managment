@@ -1,0 +1,462 @@
+diff --git a/server/cmd/patchcheck/main.go b/server/cmd/patchcheck/main.go
+new file mode 100644
+index 0000000..bd412da
+--- /dev/null
++++ b/server/cmd/patchcheck/main.go
+@@ -0,0 +1,26 @@
++// patchcheck is a local, read-only catalog integrity utility.
++package main
++
++import (
++	"flag"
++	"fmt"
++	"os"
++	"rmm.local/server/internal/patches"
++)
++
++func main() {
++	root := flag.String("catalog", "", "local administrator-controlled catalog directory")
++	id := flag.String("id", "", "approved package ID")
++	flag.Parse()
++	if *root == "" || *id == "" || flag.NArg() != 0 {
++		flag.Usage()
++		os.Exit(2)
++	}
++	digest, err := patches.Audit(*root, *id)
++	if err != nil {
++		fmt.Fprintln(os.Stderr, err)
++		os.Exit(1)
++	}
++	fmt.Printf("SHA-256 matches: %s\n", digest)
++	fmt.Println("Integrity only; publisher signature and authorization must be verified separately. Nothing was executed.")
++}
+diff --git a/server/docs/PATCH-CATALOG-AUDIT.md b/server/docs/PATCH-CATALOG-AUDIT.md
+new file mode 100644
+index 0000000..02a30fc
+--- /dev/null
++++ b/server/docs/PATCH-CATALOG-AUDIT.md
+@@ -0,0 +1,33 @@
++# Локальная проверка каталога пакетов
++
++Восстановленная часть модуля проверяет каталог разрешённых пакетов и SHA-256 локального файла. Она не устанавливает пакеты, не загружает файлы по URL и не расширяет типы удалённых заданий Station. WebSocket и схема БД не меняются.
++
++Каталог и папка Packages должны быть доступны на запись только доверенному локальному администратору. Пример структуры:
++
++```text
++C:\Program Files\Station\
++  patches.json
++  Packages\
++    vendor-patch.exe
++```
++
++Пример `patches.json` (замените условный хеш на опубликованный поставщиком):
++
++```json
++{
++  "vendor-2026": {
++    "file": "vendor-patch.exe",
++    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
++  }
++}
++```
++
++Проверка из каталога `server`:
++
++```powershell
++go test ./internal/patches ./cmd/patchcheck
++go run ./cmd/patchcheck -catalog 'C:\Program Files\Station' -id vendor-2026
++Get-AuthenticodeSignature -LiteralPath 'C:\Program Files\Station\Packages\vendor-patch.exe'
++```
++
++Совпадение хеша подтверждает только целостность относительно доверенного каталога. Оно не подтверждает происхождение программы. Администратор должен отдельно сверить статус подписи, доверенного издателя и необходимость установки. Проверка путей не заменяет контроль ACL и не гарантирует защиту от конкурентного изменения каталога привилегированным процессом. Полноценная проверка Windows требует запуска тестов на Windows.
+diff --git a/server/internal/patches/audit.go b/server/internal/patches/audit.go
+new file mode 100644
+index 0000000..b8a5a8d
+--- /dev/null
++++ b/server/internal/patches/audit.go
+@@ -0,0 +1,99 @@
++package patches
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"io"
++	"os"
++	"path/filepath"
++)
++
++const maxPackageBytes int64 = 512 << 20
++
++// Audit verifies an existing local package. It does not download or run files.
++// The catalog directory must be protected by the local administrator.
++func Audit(root, id string) (string, error) {
++	root, err := filepath.Abs(root)
++	if err != nil {
++		return "", err
++	}
++	if err := checkParents(root); err != nil {
++		return "", err
++	}
++	catalog, err := openRegular(filepath.Join(root, "patches.json"))
++	if err != nil {
++		return "", err
++	}
++	pkg, err := readPackage(catalog, id)
++	catalog.Close()
++	if err != nil {
++		return "", err
++	}
++	if pkg.File == "" {
++		return "", errors.New("audit only accepts local packages; download separately from the vendor")
++	}
++	dir := filepath.Join(root, "Packages")
++	if err := checkParents(dir); err != nil {
++		return "", err
++	}
++	f, err := openRegular(filepath.Join(dir, pkg.File))
++	if err != nil {
++		return "", err
++	}
++	defer f.Close()
++	h := sha256.New()
++	n, err := io.Copy(h, io.LimitReader(f, maxPackageBytes+1))
++	if err != nil {
++		return "", err
++	}
++	if n > maxPackageBytes {
++		return "", errors.New("package exceeds 512 MiB")
++	}
++	digest := hex.EncodeToString(h.Sum(nil))
++	if digest != pkg.SHA256 {
++		return "", errors.New("package SHA-256 mismatch")
++	}
++	return digest, nil
++}
++
++func checkParents(dir string) error {
++	parent := filepath.Dir(dir)
++	if parent != dir {
++		if err := checkParents(parent); err != nil {
++			return err
++		}
++	}
++	info, err := os.Lstat(dir)
++	if err != nil {
++		return err
++	}
++	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
++		return fmt.Errorf("not a regular directory: %s", dir)
++	}
++	return rejectReparse(dir)
++}
++
++func openRegular(path string) (*os.File, error) {
++	info, err := os.Lstat(path)
++	if err != nil {
++		return nil, err
++	}
++	if !info.Mode().IsRegular() {
++		return nil, errors.New("expected a regular file")
++	}
++	if err := rejectReparse(path); err != nil {
++		return nil, err
++	}
++	f, err := os.Open(path)
++	if err != nil {
++		return nil, err
++	}
++	actual, err := f.Stat()
++	if err != nil || !actual.Mode().IsRegular() || !os.SameFile(info, actual) {
++		f.Close()
++		return nil, errors.New("file changed during opening")
++	}
++	return f, nil
++}
+diff --git a/server/internal/patches/audit_test.go b/server/internal/patches/audit_test.go
+new file mode 100644
+index 0000000..434b152
+--- /dev/null
++++ b/server/internal/patches/audit_test.go
+@@ -0,0 +1,61 @@
++package patches
++
++import (
++	"crypto/sha256"
++	"encoding/json"
++	"fmt"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestAudit(t *testing.T) {
++	root := t.TempDir()
++	// Some systems put temporary files beneath a symlink.
++	root, err := filepath.EvalSymlinks(root)
++	if err != nil {
++		t.Fatal(err)
++	}
++	dir := filepath.Join(root, "Packages")
++	if err := os.Mkdir(dir, 0700); err != nil {
++		t.Fatal(err)
++	}
++	data := []byte("test fixture, not an executable")
++	digest := fmt.Sprintf("%x", sha256.Sum256(data))
++	catalog, err := json.Marshal(map[string]Package{"p1": {File: "patch.exe", SHA256: digest}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(root, "patches.json"), catalog, 0600); err != nil {
++		t.Fatal(err)
++	}
++	name := filepath.Join(dir, "patch.exe")
++	if err := os.WriteFile(name, data, 0600); err != nil {
++		t.Fatal(err)
++	}
++	if got, err := Audit(root, "p1"); err != nil || got != digest {
++		t.Fatalf("got %s, %v", got, err)
++	}
++	if _, err := Audit(root, "unknown"); err == nil {
++		t.Fatal("accepted unknown ID")
++	}
++	if err := os.WriteFile(name, []byte("tampered"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := Audit(root, "p1"); err == nil {
++		t.Fatal("accepted tampered file")
++	}
++	if err := os.Remove(name); err != nil {
++		t.Fatal(err)
++	}
++	other := filepath.Join(root, "outside.exe")
++	if err := os.WriteFile(other, data, 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Symlink(other, name); err != nil {
++		t.Skipf("symlink creation unavailable: %v", err)
++	}
++	if _, err := Audit(root, "p1"); err == nil {
++		t.Fatal("accepted symbolic link")
++	}
++}
+diff --git a/server/internal/patches/catalog.go b/server/internal/patches/catalog.go
+new file mode 100644
+index 0000000..ecca7f5
+--- /dev/null
++++ b/server/internal/patches/catalog.go
+@@ -0,0 +1,91 @@
++package patches
++
++import (
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"io"
++	"net/url"
++	"path"
++	"regexp"
++	"strings"
++)
++
++var (
++	patchID     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
++	packageFile = regexp.MustCompile(`(?i)^[a-z0-9][a-z0-9._-]{0,99}\.exe$`)
++)
++
++func ValidID(id string) bool { return patchID.MatchString(id) }
++
++// Windows reserves device names even when they have an extension.
++func validLocalPackageFile(name string) bool {
++	if !packageFile.MatchString(name) {
++		return false
++	}
++	base, _, _ := strings.Cut(strings.ToUpper(name), ".")
++	switch base {
++	case "CON", "PRN", "AUX", "NUL":
++		return false
++	}
++	if len(base) == 4 && (strings.HasPrefix(base, "COM") || strings.HasPrefix(base, "LPT")) && base[3] >= '1' && base[3] <= '9' {
++		return false
++	}
++	return true
++}
++
++type Package struct {
++	URL    string   `json:"url,omitempty"`
++	File   string   `json:"file,omitempty"`
++	SHA256 string   `json:"sha256"`
++	Args   []string `json:"args,omitempty"`
++}
++
++func readPackage(reader io.Reader, id string) (Package, error) {
++	if !ValidID(id) {
++		return Package{}, errors.New("invalid patch ID")
++	}
++	const limit = 64 << 10
++	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
++	if err != nil {
++		return Package{}, err
++	}
++	if len(data) > limit {
++		return Package{}, errors.New("patch catalog is larger than 64 KiB")
++	}
++	var catalog map[string]Package
++	decoder := json.NewDecoder(strings.NewReader(string(data)))
++	decoder.DisallowUnknownFields()
++	if decoder.Decode(&catalog) != nil || decoder.Decode(new(any)) != io.EOF {
++		return Package{}, errors.New("invalid patch catalog")
++	}
++	pkg, ok := catalog[id]
++	if !ok {
++		return Package{}, errors.New("patch is not approved in the local catalog")
++	}
++	if (pkg.URL == "") == (pkg.File == "") {
++		return Package{}, errors.New("catalog entry must contain either an HTTPS URL or a local package filename")
++	}
++	if pkg.URL != "" {
++		source, err := url.Parse(pkg.URL)
++		if err != nil || source.Scheme != "https" || source.Hostname() == "" || source.User != nil || source.Fragment != "" || !strings.EqualFold(path.Ext(source.Path), ".exe") {
++			return Package{}, errors.New("catalog URL must be a direct HTTPS URL to an .exe")
++		}
++	} else if !validLocalPackageFile(pkg.File) {
++		return Package{}, errors.New("catalog file must be a plain .exe filename in the local Packages folder")
++	}
++	digest, err := hex.DecodeString(pkg.SHA256)
++	if err != nil || len(digest) != 32 {
++		return Package{}, errors.New("catalog entry needs a SHA-256 digest")
++	}
++	if len(pkg.Args) > 20 {
++		return Package{}, errors.New("catalog entry has too many installer arguments")
++	}
++	for _, arg := range pkg.Args {
++		if len(arg) > 256 || strings.ContainsAny(arg, "\x00\r\n") {
++			return Package{}, errors.New("invalid local installer argument")
++		}
++	}
++	pkg.SHA256 = strings.ToLower(pkg.SHA256)
++	return pkg, nil
++}
+diff --git a/server/internal/patches/catalog_security_test.go b/server/internal/patches/catalog_security_test.go
+new file mode 100644
+index 0000000..ce27212
+--- /dev/null
++++ b/server/internal/patches/catalog_security_test.go
+@@ -0,0 +1,36 @@
++package patches
++
++import (
++	"encoding/json"
++	"strings"
++	"testing"
++)
++
++func TestCatalogRejectsWindowsDeviceNames(t *testing.T) {
++	for _, name := range []string{"CON.exe", "prn.EXE", "aux.backup.exe", "NUL.exe", "COM1.exe", "com9.update.exe", "LPT1.exe", "lpt9.exe", "../patch.exe", "patch.exe:stream", "patch.exe ", "patch.bat"} {
++		t.Run(name, func(t *testing.T) {
++			entry, err := json.Marshal(map[string]Package{"approved": {File: name, SHA256: strings.Repeat("a", 64)}})
++			if err != nil {
++				t.Fatal(err)
++			}
++			if _, err := readPackage(strings.NewReader(string(entry)), "approved"); err == nil {
++				t.Fatal("unsafe local filename accepted")
++			}
++		})
++	}
++	for _, name := range []string{"security-2026.exe", "COM10.exe", "vendor.update.EXE"} {
++		t.Run(name, func(t *testing.T) {
++			entry, err := json.Marshal(map[string]Package{"approved": {File: name, SHA256: strings.Repeat("A", 64)}})
++			if err != nil {
++				t.Fatal(err)
++			}
++			pkg, err := readPackage(strings.NewReader(string(entry)), "approved")
++			if err != nil {
++				t.Fatal(err)
++			}
++			if pkg.File != name || pkg.SHA256 != strings.Repeat("a", 64) {
++				t.Fatalf("unexpected normalized package: %+v", pkg)
++			}
++		})
++	}
++}
+diff --git a/server/internal/patches/catalog_test.go b/server/internal/patches/catalog_test.go
+new file mode 100644
+index 0000000..c31eb34
+--- /dev/null
++++ b/server/internal/patches/catalog_test.go
+@@ -0,0 +1,34 @@
++package patches
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestLocalCatalogRequiresApprovedExecutableAndDigest(t *testing.T) {
++	const sum = `"sha256":"1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF"`
++	for _, test := range []struct {
++		name  string
++		entry string
++		valid bool
++	}{
++		{"HTTPS installer", `"url":"https://vendor.example/patch.exe",` + sum, true},
++		{"local installer", `"file":"verified-patch.EXE",` + sum, true},
++		{"batch file", `"file":"patch.bat",` + sum, false},
++		{"traversal", `"file":"../patch.exe",` + sum, false},
++		{"overwrite source", `"url":"https://vendor.example/patch.exe","file":"patch.exe",` + sum, false},
++		{"plain HTTP", `"url":"http://vendor.example/patch.exe",` + sum, false},
++		{"missing digest", `"file":"patch.exe"`, false},
++		{"command field", `"file":"patch.exe","command":"anything",` + sum, false},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			_, err := readPackage(strings.NewReader(`{"approved-42":{`+test.entry+`}}`), "approved-42")
++			if (err == nil) != test.valid {
++				t.Fatalf("valid = %v; err = %v", test.valid, err)
++			}
++		})
++	}
++	if _, err := readPackage(strings.NewReader(`{}`), "unapproved"); err == nil {
++		t.Fatal("an absent local package was accepted")
++	}
++}
+diff --git a/server/internal/patches/reparse_other.go b/server/internal/patches/reparse_other.go
+new file mode 100644
+index 0000000..4723647
+--- /dev/null
++++ b/server/internal/patches/reparse_other.go
+@@ -0,0 +1,5 @@
++//go:build !windows
++
++package patches
++
++func rejectReparse(path string) error { return nil }
+diff --git a/server/internal/patches/reparse_windows.go b/server/internal/patches/reparse_windows.go
+new file mode 100644
+index 0000000..81d4b73
+--- /dev/null
++++ b/server/internal/patches/reparse_windows.go
+@@ -0,0 +1,23 @@
++//go:build windows
++
++package patches
++
++import (
++	"errors"
++	"syscall"
++)
++
++func rejectReparse(path string) error {
++	name, err := syscall.UTF16PtrFromString(path)
++	if err != nil {
++		return err
++	}
++	attrs, err := syscall.GetFileAttributes(name)
++	if err != nil {
++		return err
++	}
++	if attrs&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
++		return errors.New("reparse points are not allowed")
++	}
++	return nil
++}

@@ -1,0 +1,424 @@
+diff --git a/server/cmd/agent/main.go b/server/cmd/agent/main.go
+--- a/server/cmd/agent/main.go
++++ b/server/cmd/agent/main.go
+@@ -41,4 +41,5 @@
+ 	id          identity
+ 	certificate atomic.Pointer[tls.Certificate]
++	socket      socketTransport
+ }
+ func (c *client) call(ctx context.Context, path string, body any, extra map[string]string, out any) error {
+@@ -77,14 +78,13 @@
+ 		return e
+ 	}
+-	return c.call(ctx, "/api/v1/agents/"+c.id.ID+"/heartbeat", map[string]any{"sysinfo": s}, nil, nil)
++	return c.wsCall(ctx, "telemetry", s, nil)
+ }
+ func (c *client) job(ctx context.Context) error {
+ 	var l *lease
+-	if e := c.call(ctx, "/api/v2/agent/jobs/claim", struct{}{}, nil, &l); e != nil || l == nil {
++	if e := c.wsCall(ctx, "job_claim", struct{}{}, &l); e != nil || l == nil {
+ 		return e
+ 	}
+-	p := "/api/v2/agent/jobs/" + l.ID + "/state"
+ 	update := func(state string, result any) error {
+-		return c.call(ctx, p, map[string]any{"lease_id": l.Lease, "state": state, "result": result}, nil, nil)
++		return c.wsCall(ctx, "job_state", map[string]any{"target_id": l.ID, "lease_id": l.Lease, "state": state, "result": result}, nil)
+ 	}
+ 	if e := update("running", nil); e != nil {
+@@ -103,6 +103,6 @@
+ 	case "collect_telemetry":
+ 		result, e = diagnostics.Collect(work)
+ 		if e == nil {
+-			e = c.call(work, "/api/v1/agents/"+c.id.ID+"/heartbeat", map[string]any{"sysinfo": result}, nil, nil)
++			e = c.wsCall(work, "telemetry", result, nil)
+ 		}
+ 	default:
+@@ -226,6 +226,7 @@
+ 		c.certificate.Store(certificate)
+ 		c.http.CloseIdleConnections()
+ 	}
++	defer c.closeSocket()
+ 	var wg sync.WaitGroup
+ 	wg.Add(1)
+ 	go func() {
+diff --git a/server/internal/httpapi/api.go b/server/internal/httpapi/api.go
+--- a/server/internal/httpapi/api.go
++++ b/server/internal/httpapi/api.go
+@@ -489,5 +489,24 @@
+ 		if e != nil || !ok {
+ 			return
++		}
++		if msg.Type == "v2_request" {
++			if v < 2 || (a.AgentCA != nil && a.agentCertificate(r, x.ID) != nil) {
++				return
++			}
++			requestCtx, stop := context.WithTimeout(ctx, 10*time.Second)
++			version, err := a.Agents.Verify(requestCtx, x.ID, x.Token)
++			if err != nil || version < 2 {
++				stop()
++				return
++			}
++			reply := a.wsV2(requestCtx, x.ID, msg.Payload)
++			stop()
++			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
++			if conn.WriteJSON(reply) != nil {
++				return
++			}
++			_ = conn.SetReadDeadline(time.Now().Add(a.Config.Heartbeat + 5*time.Second))
++			continue
+ 		}
+ 		if msg.Type != "sysinfo" && msg.Type != "pong" && msg.Type != "heartbeat" {
+ 			continue
+diff --git a/server/cmd/agent/socket.go b/server/cmd/agent/socket.go
+new file mode 100644
+--- /dev/null
++++ b/server/cmd/agent/socket.go
+@@ -0,0 +1,136 @@
++package main
++
++import (
++	"context"
++	"crypto/tls"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net/http"
++	"net/url"
++	"sync"
++	"time"
++
++	"github.com/gorilla/websocket"
++)
++
++// One request/reply at a time; diagnostic execution happens outside this lock.
++type socketTransport struct {
++	mu   sync.Mutex
++	conn *websocket.Conn
++	cert *tls.Certificate
++}
++
++func (s *socketTransport) reset() {
++	if s.conn != nil {
++		_ = s.conn.Close()
++		s.conn = nil
++	}
++	s.cert = nil
++}
++
++func (c *client) closeSocket() {
++	c.socket.mu.Lock()
++	defer c.socket.mu.Unlock()
++	c.socket.reset()
++}
++
++func (c *client) openSocket(ctx context.Context) error {
++	u, err := url.Parse(c.base)
++	if err != nil {
++		return err
++	}
++	switch u.Scheme {
++	case "https":
++		u.Scheme = "wss"
++	case "http":
++		u.Scheme = "ws" // run already restricts HTTP to loopback.
++	default:
++		return errors.New("unsupported server scheme")
++	}
++	u.Path = "/ws/agent"
++	d := websocket.Dialer{Proxy: http.ProxyFromEnvironment, HandshakeTimeout: 5 * time.Second,
++		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, GetClientCertificate: c.getCertificate}}
++	cert := c.certificate.Load()
++	conn, resp, err := d.DialContext(ctx, u.String(), nil)
++	if err != nil {
++		if resp != nil && resp.Body != nil {
++			_ = resp.Body.Close()
++		}
++		return err
++	}
++	conn.SetReadLimit(256 << 10)
++	deadline, _ := ctx.Deadline()
++	_ = conn.SetWriteDeadline(deadline)
++	_ = conn.SetReadDeadline(deadline)
++	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
++	defer stop()
++	if err = conn.WriteJSON(map[string]string{"agent_id": c.id.ID, "token": c.id.Token}); err == nil {
++		var ack struct {
++			Type string `json:"type"`
++		}
++		err = conn.ReadJSON(&ack)
++		if err == nil && ack.Type != "auth_ok" {
++			err = errors.New("WebSocket authentication rejected")
++		}
++	}
++	if err != nil {
++		_ = conn.Close()
++		return err
++	}
++	c.socket.conn, c.socket.cert = conn, cert
++	return nil
++}
++
++func (c *client) wsCall(parent context.Context, op string, payload any, out any) error {
++	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
++	defer cancel()
++	c.socket.mu.Lock()
++	defer c.socket.mu.Unlock()
++	if err := ctx.Err(); err != nil {
++		return err
++	}
++	if c.socket.conn != nil && c.socket.cert != c.certificate.Load() {
++		c.socket.reset()
++	}
++	if c.socket.conn == nil {
++		if err := c.openSocket(ctx); err != nil {
++			return err
++		}
++	}
++	conn := c.socket.conn
++	deadline, _ := ctx.Deadline()
++	_ = conn.SetWriteDeadline(deadline)
++	_ = conn.SetReadDeadline(deadline)
++	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
++	defer stop()
++	request := map[string]any{"type": "v2_request", "payload": map[string]any{"op": op, "data": payload}}
++	var reply struct {
++		Type  string          `json:"type"`
++		OK    bool            `json:"ok"`
++		Error string          `json:"error"`
++		Data  json.RawMessage `json:"data"`
++	}
++	if err := conn.WriteJSON(request); err != nil {
++		c.socket.reset()
++		return err
++	}
++	if err := conn.ReadJSON(&reply); err != nil {
++		c.socket.reset()
++		return err
++	}
++	if reply.Type != "v2_response" {
++		c.socket.reset()
++		return errors.New("unexpected WebSocket response")
++	}
++	if !reply.OK {
++		return fmt.Errorf("%s: %s", op, reply.Error)
++	}
++	if out != nil {
++		if err := json.Unmarshal(reply.Data, out); err != nil {
++			c.socket.reset()
++			return err
++		}
++	}
++	return nil
++}
+diff --git a/server/internal/httpapi/socket_v2.go b/server/internal/httpapi/socket_v2.go
+new file mode 100644
+--- /dev/null
++++ b/server/internal/httpapi/socket_v2.go
+@@ -0,0 +1,79 @@
++package httpapi
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"log/slog"
++
++	"rmm.local/server/internal/jobs"
++	"rmm.local/server/internal/platform"
++)
++
++type socketReply struct {
++	Type  string `json:"type"`
++	OK    bool   `json:"ok"`
++	Data  any    `json:"data"`
++	Error string `json:"error,omitempty"`
++}
++
++// Only fixed v2 diagnostics use this transport. The authenticated ID is
++// supplied by the existing WS session, never by the message payload.
++func (a API) wsV2(ctx context.Context, id string, raw json.RawMessage) socketReply {
++	reply := socketReply{Type: "v2_response"}
++	var request struct {
++		Op   string          `json:"op"`
++		Data json.RawMessage `json:"data"`
++	}
++	var err error
++	if err = json.Unmarshal(raw, &request); err != nil {
++		reply.Error = "invalid request"
++		return reply
++	}
++	switch request.Op {
++	case "telemetry":
++		if len(request.Data) == 0 || !json.Valid(request.Data) || string(request.Data) == "null" {
++			err = platform.ErrInvalid
++			break
++		}
++		err = a.Agents.Touch(ctx, id)
++		if err == nil {
++			err = a.Telemetry.Ingest(ctx, id, request.Data)
++		}
++	case "job_claim":
++		reply.Data, err = a.Jobs.Claim(ctx, id)
++	case "job_state":
++		var update struct {
++			Target string          `json:"target_id"`
++			Lease  string          `json:"lease_id"`
++			State  jobs.State      `json:"state"`
++			Result json.RawMessage `json:"result"`
++		}
++		if json.Unmarshal(request.Data, &update) != nil || len(update.Target) != 36 || len(update.Lease) != 36 {
++			err = platform.ErrInvalid
++			break
++		}
++		err = a.Jobs.Update(ctx, id, update.Target, update.Lease, update.State, update.Result)
++	default:
++		err = platform.ErrInvalid
++	}
++	if err == nil {
++		reply.OK = true
++		return reply
++	}
++	reply.Data = nil
++	switch {
++	case errors.Is(err, platform.ErrInvalid):
++		reply.Error = "invalid request"
++	case errors.Is(err, platform.ErrUnauthorized):
++		reply.Error = "unauthorized"
++	case errors.Is(err, platform.ErrNotFound):
++		reply.Error = "not found"
++	case errors.Is(err, platform.ErrConflict):
++		reply.Error = "conflict"
++	default:
++		reply.Error = "internal error"
++		slog.Warn("agent WebSocket operation failed", "operation", request.Op, "error", err)
++	}
++	return reply
++}
+diff --git a/server/cmd/agent/socket_test.go b/server/cmd/agent/socket_test.go
+new file mode 100644
+--- /dev/null
++++ b/server/cmd/agent/socket_test.go
+@@ -0,0 +1,93 @@
++package main
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/gorilla/websocket"
++)
++
++func TestSocketTransportReuse(t *testing.T) {
++	var connections atomic.Int32
++	up := websocket.Upgrader{}
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		conn, err := up.Upgrade(w, r, nil)
++		if err != nil {
++			return
++		}
++		defer conn.Close()
++		connections.Add(1)
++		var auth map[string]string
++		if conn.ReadJSON(&auth) != nil || auth["agent_id"] != "station" || auth["token"] != "test-token" {
++			return
++		}
++		if conn.WriteJSON(map[string]string{"type": "auth_ok"}) != nil {
++			return
++		}
++		for {
++			var req struct {
++				Type    string `json:"type"`
++				Payload struct {
++					Op string `json:"op"`
++				} `json:"payload"`
++			}
++			if conn.ReadJSON(&req) != nil {
++				return
++			}
++			if req.Type != "v2_request" || (req.Payload.Op != "telemetry" && req.Payload.Op != "job_claim") {
++				return
++			}
++			if conn.WriteJSON(map[string]any{"type": "v2_response", "ok": true, "data": nil}) != nil {
++				return
++			}
++		}
++	}))
++	defer server.Close()
++	c := &client{base: server.URL, id: identity{ID: "station", Token: "test-token"}}
++	defer c.closeSocket()
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	if err := c.wsCall(ctx, "telemetry", map[string]int{"cpu_usage": 1}, nil); err != nil {
++		t.Fatal(err)
++	}
++	var l *lease
++	if err := c.wsCall(ctx, "job_claim", struct{}{}, &l); err != nil {
++		t.Fatal(err)
++	}
++	if l != nil {
++		t.Fatal("expected empty queue")
++	}
++	if got := connections.Load(); got != 1 {
++		t.Fatalf("connections = %d, want 1", got)
++	}
++}
++
++func TestSocketAuthenticationRejected(t *testing.T) {
++	up := websocket.Upgrader{}
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		conn, err := up.Upgrade(w, r, nil)
++		if err != nil {
++			return
++		}
++		defer conn.Close()
++		var auth map[string]string
++		if conn.ReadJSON(&auth) == nil {
++			_ = conn.WriteJSON(map[string]string{"type": "denied"})
++		}
++	}))
++	defer server.Close()
++	c := &client{base: server.URL, id: identity{ID: "station", Token: "test-token"}}
++	defer c.closeSocket()
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	if err := c.wsCall(ctx, "job_claim", struct{}{}, nil); err == nil {
++		t.Fatal("expected authentication failure")
++	}
++	if c.socket.conn != nil {
++		t.Fatal("unauthenticated connection retained")
++	}
++}
+diff --git a/server/internal/httpapi/socket_v2_test.go b/server/internal/httpapi/socket_v2_test.go
+new file mode 100644
+--- /dev/null
++++ b/server/internal/httpapi/socket_v2_test.go
+@@ -0,0 +1,16 @@
++package httpapi
++
++import (
++	"context"
++	"encoding/json"
++	"testing"
++)
++
++func TestSocketV2RejectsUnsupportedOperations(t *testing.T) {
++	for _, raw := range []string{`{`, `{"op":"unsupported","data":{}}`, `{"op":"job_state","data":{}}`, `{"op":"telemetry","data":null}`} {
++		reply := (API{}).wsV2(context.Background(), "station", json.RawMessage(raw))
++		if reply.OK || reply.Error != "invalid request" {
++			t.Fatalf("unexpected response: %+v", reply)
++		}
++	}
++}
+diff --git a/server/README.md b/server/README.md
+--- a/server/README.md
++++ b/server/README.md
+@@ -84,4 +84,4 @@
+ Агент раз в 30 сек. отправляет телеметрию, раз в 10 сек. проверяет очередь и исполняет **только** три встроенные read-only операции: `health_check`, `collect_telemetry`, `inventory_summary`. Linux инвентаризирует dpkg/rpm/apk, Windows — доступные HKLM uninstall DisplayName; список ограничен размером и не охватывает все portable/UWP/user-local приложения. Диски: корневой раздел Linux / системный диск Windows, не все физические тома.
+-Агент использует HTTPS REST; backend сохраняет отдельный WebSocket transport для совместимых агентов. Исходный Rust-агент не переписан и не проверен с новой регистрацией и v2 leases. Для существующих станций требуется адаптация или контролируемая повторная регистрация. Произвольные shell/PowerShell команды, передача файлов, видеопоток и скрытые действия не реализованы.
++Агент v2 использует постоянное WebSocket-соединение `/ws/agent` (WSS вне loopback) для телеметрии, получения задания и передачи состояния/результата. Первичная регистрация и продление сертификата остаются на HTTPS REST. Очередь PostgreSQL проверяется раз в 10 секунд через WebSocket; автоматическое повторное выполнение задания при разрыве не предусмотрено. Исходный Rust-агент не проверен с новой регистрацией и v2 leases. Произвольные shell/PowerShell команды, передача файлов, видеопоток и скрытые действия не реализованы.
+ ### Подписанные релизы агента
+ 

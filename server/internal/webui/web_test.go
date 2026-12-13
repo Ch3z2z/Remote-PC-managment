@@ -9,7 +9,7 @@ import (
 
 func TestSectionURLsServeTheDashboard(t *testing.T) {
 	handler := Handler()
-	for _, path := range []string{"/", "/agents", "/groups", "/jobs", "/templates", "/alerts", "/users", "/audit"} {
+	for _, path := range []string{"/", "/agents", "/groups", "/jobs", "/templates", "/alerts", "/users", "/audit", "/applications", "/files", "/maintenance"} {
 		t.Run(path, func(t *testing.T) {
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))

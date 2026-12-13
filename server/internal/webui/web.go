@@ -15,14 +15,14 @@ func Handler() http.Handler {
 	h := http.FileServer(http.FS(root))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/app.js", "/style.css":
+		case "/app.js", "/style.css", "/maintenance-data.js":
 			w.Header().Set("Cache-Control", "no-cache")
 			h.ServeHTTP(w, r)
 			return
 		}
 		path := strings.TrimSuffix(r.URL.Path, "/")
 		switch path {
-		case "", "/agents", "/groups", "/jobs", "/templates", "/alerts", "/users", "/audit":
+		case "", "/agents", "/groups", "/jobs", "/templates", "/alerts", "/users", "/audit", "/applications", "/files", "/maintenance":
 		default:
 			http.NotFound(w, r)
 			return

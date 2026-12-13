@@ -175,3 +175,7 @@ RMM_BASE="$PUBLIC_URL" python3 scripts/smoke.py
 ```
 
 CI в [корне репозитория](../.github/workflows/ci.yml) выполняет сборку, race tests и проверку живого стека Compose. Для браузерного теста с имитацией API установите `playwright` и Chromium, затем запустите `python3 scripts/ui_preview_test.py`. Переменная `CHROMIUM` позволяет задать путь к браузеру. [Результаты проверок и ограничения](docs/VERIFICATION.md). [API](docs/API.md) и [дополнения v2](docs/API-v2.md).
+
+## Локальные инструменты сопровождения
+
+Разделы администратора «Программы», «Файлы», «Обновления» и отдельная интерактивная утилита описаны в [LOCAL-MAINTENANCE.md](docs/LOCAL-MAINTENANCE.md). Сетевой агент остаётся диагностическим.

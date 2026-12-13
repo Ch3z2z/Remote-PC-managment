@@ -1,0 +1,726 @@
+diff --git a/server/README.md b/server/README.md
+index 53a44d0..5acf920 100644
+--- a/server/README.md
++++ b/server/README.md
+@@ -175,3 +175,7 @@ RMM_BASE="$PUBLIC_URL" python3 scripts/smoke.py
+ ```
+ 
+ CI в [корне репозитория](../.github/workflows/ci.yml) выполняет сборку, race tests и проверку живого стека Compose. Для браузерного теста с имитацией API установите `playwright` и Chromium, затем запустите `python3 scripts/ui_preview_test.py`. Переменная `CHROMIUM` позволяет задать путь к браузеру. [Результаты проверок и ограничения](docs/VERIFICATION.md). [API](docs/API.md) и [дополнения v2](docs/API-v2.md).
++
++## Локальные инструменты сопровождения
++
++Разделы администратора «Программы», «Файлы», «Обновления» и отдельная интерактивная утилита описаны в [LOCAL-MAINTENANCE.md](docs/LOCAL-MAINTENANCE.md). Сетевой агент остаётся диагностическим.
+diff --git a/server/cmd/patchcheck/main.go b/server/cmd/patchcheck/main.go
+index bd412da..7888fd7 100644
+--- a/server/cmd/patchcheck/main.go
++++ b/server/cmd/patchcheck/main.go
+@@ -2,15 +2,18 @@
+ package main
+ 
+ import (
++	"encoding/json"
+ 	"flag"
+ 	"fmt"
+ 	"os"
+ 	"rmm.local/server/internal/patches"
++	"time"
+ )
+ 
+ func main() {
+ 	root := flag.String("catalog", "", "local administrator-controlled catalog directory")
+ 	id := flag.String("id", "", "approved package ID")
++	report := flag.Bool("json", false, "emit a local JSON integrity report")
+ 	flag.Parse()
+ 	if *root == "" || *id == "" || flag.NArg() != 0 {
+ 		flag.Usage()
+@@ -21,6 +24,13 @@ func main() {
+ 		fmt.Fprintln(os.Stderr, err)
+ 		os.Exit(1)
+ 	}
++	if *report {
++		if err := json.NewEncoder(os.Stdout).Encode(map[string]any{"format": "station-patch-audit-v1", "id": *id, "sha256": digest, "checked_at": time.Now().UTC(), "integrity": "match"}); err != nil {
++			fmt.Fprintln(os.Stderr, err)
++			os.Exit(1)
++		}
++		return
++	}
+ 	fmt.Printf("SHA-256 matches: %s\n", digest)
+ 	fmt.Println("Integrity only; publisher signature and authorization must be verified separately. Nothing was executed.")
+ }
+diff --git a/server/cmd/station-local/main.go b/server/cmd/station-local/main.go
+new file mode 100644
+index 0000000..675eb7f
+--- /dev/null
++++ b/server/cmd/station-local/main.go
+@@ -0,0 +1,207 @@
++// station-local is a manually launched, interactive local utility, separate
++// from the network-facing Station agent. It never accepts remote jobs.
++package main
++
++import (
++	"bufio"
++	"encoding/json"
++	"errors"
++	"flag"
++	"fmt"
++	"io"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"rmm.local/server/internal/localtools"
++	"runtime"
++	"strings"
++)
++
++func run(args []string) error {
++	if len(args) == 0 {
++		return errors.New("usage: station-local snapshot -root DIRECTORY -label LABEL -out FILE | apps -catalog FILE")
++	}
++	switch args[0] {
++	case "snapshot":
++		f := flag.NewFlagSet("snapshot", flag.ContinueOnError)
++		root := f.String("root", "", "directory selected locally")
++		label := f.String("label", "", "display name (not a private path)")
++		out := f.String("out", "", "new JSON file")
++		if e := f.Parse(args[1:]); e != nil {
++			return e
++		}
++		if *root == "" || *out == "" || f.NArg() != 0 {
++			return errors.New("root, label and out required")
++		}
++		fmt.Fprintln(os.Stderr, "This exports filenames, sizes and timestamps, not content. Review the JSON before sharing. Type YES to continue:")
++		r := bufio.NewScanner(os.Stdin)
++		if !r.Scan() || r.Text() != "YES" {
++			return errors.New("cancelled")
++		}
++		s, e := localtools.Scan(*root, *label)
++		if e != nil {
++			return e
++		}
++		b, e := json.MarshalIndent(s, "", "  ")
++		if e != nil {
++			return e
++		}
++		if len(b) > 4<<20 {
++			return errors.New("snapshot exceeds 4 MiB; choose a smaller directory")
++		}
++		file, e := os.OpenFile(*out, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
++		if e != nil {
++			return e
++		}
++		_, e = file.Write(b)
++		ce := file.Close()
++		if e == nil {
++			e = ce
++		}
++		if e != nil {
++			_ = os.Remove(*out)
++			return e
++		}
++		fmt.Println("Snapshot saved locally:", *out)
++		return nil
++	case "apps":
++		f := flag.NewFlagSet("apps", flag.ContinueOnError)
++		catalog := f.String("catalog", "", "local allowlist JSON")
++		if e := f.Parse(args[1:]); e != nil {
++			return e
++		}
++		if *catalog == "" || f.NArg() != 0 {
++			return errors.New("local catalog required")
++		}
++		return apps(*catalog, os.Stdin, os.Stdout)
++	default:
++		return errors.New("unknown operation")
++	}
++}
++func apps(catalog string, in io.Reader, out io.Writer) error {
++	f, e := os.Open(catalog)
++	if e != nil {
++		return e
++	}
++	defer f.Close()
++	b, e := io.ReadAll(io.LimitReader(f, 65537))
++	if e != nil {
++		return e
++	}
++	if len(b) > 65536 {
++		return errors.New("catalog too large")
++	}
++	var allowed map[string]string
++	if e = json.Unmarshal(b, &allowed); e != nil {
++		return e
++	}
++	if len(allowed) == 0 || len(allowed) > 100 {
++		return errors.New("catalog must have 1–100 entries")
++	}
++	for id, p := range allowed {
++		if id == "" || strings.ContainsAny(id, " \t\r\n") || !filepath.IsAbs(p) || strings.ContainsAny(p, "\x00\r\n") || (runtime.GOOS == "windows" && !strings.EqualFold(filepath.Ext(p), ".exe")) {
++			return errors.New("catalog requires simple IDs and absolute executable paths")
++		}
++	}
++	fmt.Fprintln(out, "LOCAL ONLY. Commands: list, open ID, close ID, quit. No remote input. Close terminates only a process started in this session and may lose unsaved work.")
++	type running struct {
++		cmd  *exec.Cmd
++		done chan struct{}
++	}
++	active := map[string]running{}
++	s := bufio.NewScanner(in)
++	for {
++		fmt.Fprint(out, "> ")
++		if !s.Scan() {
++			return s.Err()
++		}
++		fields := strings.Fields(s.Text())
++		if len(fields) == 0 {
++			continue
++		}
++		for id, p := range active {
++			select {
++			case <-p.done:
++				delete(active, id)
++			default:
++			}
++		}
++		if len(fields) == 1 && fields[0] == "quit" {
++			return nil
++		}
++		if len(fields) == 1 && fields[0] == "list" {
++			for id, p := range allowed {
++				_, ok := active[id]
++				fmt.Fprintf(out, "%s | running: %t | %s\n", id, ok, p)
++			}
++			continue
++		}
++		if len(fields) != 2 {
++			fmt.Fprintln(out, "Invalid command")
++			continue
++		}
++		id := fields[1]
++		p, ok := allowed[id]
++		if !ok {
++			fmt.Fprintln(out, "Not in local allowlist")
++			continue
++		}
++		switch fields[0] {
++		case "open":
++			if _, ok = active[id]; ok {
++				fmt.Fprintln(out, "Already started")
++				continue
++			}
++			info, e := os.Stat(p)
++			if e != nil || !info.Mode().IsRegular() {
++				fmt.Fprintln(out, "Not a regular executable")
++				continue
++			}
++			fmt.Fprintf(out, "Start %s locally? Type YES: ", p)
++			if !s.Scan() || s.Text() != "YES" {
++				continue
++			}
++			cmd := exec.Command(p)
++			cmd.Dir = filepath.Dir(p)
++			if e = cmd.Start(); e != nil {
++				fmt.Fprintln(out, e)
++				continue
++			}
++			done := make(chan struct{})
++			active[id] = running{cmd, done}
++			go func() { _ = cmd.Wait(); close(done) }()
++			fmt.Fprintln(out, "Started", id)
++		case "close":
++			proc, ok := active[id]
++			if !ok {
++				fmt.Fprintln(out, "Not started in this session; close it in the OS")
++				continue
++			}
++			fmt.Fprintf(out, "Force close %s? Unsaved work may be lost. Type YES: ", id)
++			if !s.Scan() || s.Text() != "YES" {
++				continue
++			}
++			select {
++			case <-proc.done:
++				delete(active, id)
++				fmt.Fprintln(out, "Already stopped")
++			default:
++				if e := proc.cmd.Process.Kill(); e != nil {
++					fmt.Fprintln(out, e)
++				} else {
++					<-proc.done
++					delete(active, id)
++					fmt.Fprintln(out, "Stopped", id)
++				}
++			}
++		default:
++			fmt.Fprintln(out, "Unknown command")
++		}
++	}
++}
++func main() {
++	if e := run(os.Args[1:]); e != nil {
++		fmt.Fprintln(os.Stderr, e)
++		os.Exit(1)
++	}
++}
+diff --git a/server/cmd/station-local/main_test.go b/server/cmd/station-local/main_test.go
+new file mode 100644
+index 0000000..87e0566
+--- /dev/null
++++ b/server/cmd/station-local/main_test.go
+@@ -0,0 +1,36 @@
++package main
++
++import (
++	"bytes"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++func TestAppsRequiresLocalAbsolutePath(t *testing.T) {
++	p := filepath.Join(t.TempDir(), "apps.json")
++	if err := os.WriteFile(p, []byte(`{"editor":"relative.exe"}`), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := apps(p, strings.NewReader("quit\n"), &bytes.Buffer{}); err == nil {
++		t.Fatal("accepted relative executable")
++	}
++}
++func TestAppsRejectsUnknownAndUntracked(t *testing.T) {
++	p := filepath.Join(t.TempDir(), "apps.json")
++	// The test does not start anything; use a fictitious absolute local path.
++	exe := filepath.Join(t.TempDir(), "editor.exe")
++	data, _ := json.Marshal(map[string]string{"editor": exe})
++	if err := os.WriteFile(p, []byte(data), 0600); err != nil {
++		t.Fatal(err)
++	}
++	var out bytes.Buffer
++	if err := apps(p, strings.NewReader("open missing\nclose editor\nquit\n"), &out); err != nil {
++		t.Fatal(err)
++	}
++	if !strings.Contains(out.String(), "Not in local allowlist") || !strings.Contains(out.String(), "Not started in this session") {
++		t.Fatal(out.String())
++	}
++}
+diff --git a/server/docs/LOCAL-MAINTENANCE.md b/server/docs/LOCAL-MAINTENANCE.md
+new file mode 100644
+index 0000000..eb7dc0f
+--- /dev/null
++++ b/server/docs/LOCAL-MAINTENANCE.md
+@@ -0,0 +1,50 @@
++# Локальные инструменты сопровождения и панель администратора
++
++Дополнение к Station v2 с WebSocket и локальным `patchcheck`. Новые разделы «Файлы», «Программы» и «Обновления» доступны администратору. Не добавлены удалённые задания на выполнение произвольного кода, установка EXE, удалённое чтение содержимого файлов или API управления процессами. Схема PostgreSQL, Redis, mTLS и сетевой протокол не меняются.
++
++## Сборка
++
++В каталоге `server`:
++
++```powershell
++go test ./internal/localtools ./cmd/station-local ./internal/patches ./cmd/patchcheck ./internal/webui
++node scripts/maintenance-data.test.cjs
++go build -o station-local.exe ./cmd/station-local
++go build -o patchcheck.exe ./cmd/patchcheck
++```
++
++Эти инструменты запускаются отдельно на обслуживаемой станции в сеансе локального пользователя. Не являются частью агентского ZIP-архива.
++
++## Файлы
++
++Панель показывает метаданные двух независимо выбранных деревьев. Чтобы получить снимок со станции, оператор на ней выбирает конкретный каталог:
++
++```powershell
++.\station-local.exe snapshot -root 'C:\Users\Public\Documents' -label 'Station-01 / Public' -out station01.json
++```
++
++Ввести `YES` после проверки выбранного каталога. Утилита не читает содержимое файлов, ограничена 5000 записями и 4 МиБ JSON; пропускает символические ссылки и reparse points, а также имена, начинающиеся с точки. Не выбирайте каталоги с чувствительными именами: метаданные тоже могут содержать персональные сведения. Корень диска отклоняется. Перед передачей снимок необходимо просмотреть. Импортируйте JSON вручную в левую или правую панель; на сервер JSON не отправляется. Можно выбрать локальный каталог браузера вместо JSON (пустые папки при таком выборе браузер не предоставляет). Даты папок, синтезированных браузером, приблизительные. Сравнение визуальное, не автоматическая синхронизация. Импортированные данные не сохраняются после выхода или обновления вкладки. Снимок не является подтверждением состояния станции в реальном времени.
++
++## Программы
++
++Раздел использует существующую инвентаризацию агента, а не список процессов. Можно отправить существующее задание `inventory_summary` и затем обновить страницу. Для локального запуска создайте контролируемый оператором список `apps.json`, указав фактические абсолютные пути к доверенным программам:
++
++```json
++{"editor":"C:\\Windows\\System32\\notepad.exe"}
++```
++
++```powershell
++.\station-local.exe apps -catalog apps.json
++```
++
++`list` показывает локальный список и запущенные в этой сессии процессы. `open editor` запускает выбранную программу без аргументов только после ввода `YES`. `close editor` после отдельного подтверждения принудительно завершает процесс, запущенный этой же сессией (предупреждение о возможной потере данных). Если приложение запущено другим способом или создало независимый дочерний процесс, закройте его обычным способом в ОС. `quit` завершает утилиту, оставляя запущенные приложения открытыми. Эта утилита не принимает команды из сети. Список разрешений хранится локально; веб-панель не может его изменять.
++
++## Обновления
++
++После локальной проверки разрешённого пакета:
++
++```powershell
++.\patchcheck.exe -catalog 'C:\Program Files\Station' -id vendor-update -json | Out-File -Encoding utf8 audit.json
++```
++
++Импортируйте `audit.json` в раздел «Обновления». До 100 отчётов в памяти вкладки. Это неподписанный локальный отчёт, а не серверная аттестация или доказательство доверия к издателю. Дополнительно проверьте подпись `Get-AuthenticodeSignature` и доверенного издателя. Установку выполняйте отдельно штатными средствами на станции. Проверка не запускает пакеты.
+diff --git a/server/internal/localtools/ordinary_other.go b/server/internal/localtools/ordinary_other.go
+new file mode 100644
+index 0000000..7d8dc52
+--- /dev/null
++++ b/server/internal/localtools/ordinary_other.go
+@@ -0,0 +1,5 @@
++//go:build !windows
++
++package localtools
++
++func ordinary(string) bool { return true }
+diff --git a/server/internal/localtools/ordinary_windows.go b/server/internal/localtools/ordinary_windows.go
+new file mode 100644
+index 0000000..36c30d1
+--- /dev/null
++++ b/server/internal/localtools/ordinary_windows.go
+@@ -0,0 +1,14 @@
++//go:build windows
++
++package localtools
++
++import "syscall"
++
++func ordinary(path string) bool {
++	p, e := syscall.UTF16PtrFromString(path)
++	if e != nil {
++		return false
++	}
++	a, e := syscall.GetFileAttributes(p)
++	return e == nil && a&syscall.FILE_ATTRIBUTE_REPARSE_POINT == 0
++}
+diff --git a/server/internal/localtools/snapshot.go b/server/internal/localtools/snapshot.go
+new file mode 100644
+index 0000000..324f1fd
+--- /dev/null
++++ b/server/internal/localtools/snapshot.go
+@@ -0,0 +1,102 @@
++// Package localtools implements locally initiated administrative utilities.
++// It has no network listener, agent job handler or remote input.
++package localtools
++
++import (
++	"errors"
++	"io/fs"
++	"os"
++	"path/filepath"
++	"strings"
++	"time"
++)
++
++const MaxEntries = 5000
++
++type Entry struct {
++	Path      string    `json:"path"`
++	Directory bool      `json:"directory"`
++	Size      int64     `json:"size"`
++	Modified  time.Time `json:"modified"`
++}
++type Snapshot struct {
++	Format    string    `json:"format"`
++	Label     string    `json:"label"`
++	Created   time.Time `json:"created"`
++	Entries   []Entry   `json:"entries"`
++	Truncated bool      `json:"truncated"`
++}
++
++// Scan collects only metadata, never file contents. The root must be selected
++// locally. Do not select sensitive directories; names can be confidential.
++func Scan(root, label string) (Snapshot, error) {
++	s := Snapshot{Format: "station-files-v1", Label: label, Created: time.Now().UTC(), Entries: []Entry{}}
++	if strings.TrimSpace(label) == "" || len(label) > 100 {
++		return s, errors.New("label must contain 1–100 bytes")
++	}
++	absolute, err := filepath.Abs(root)
++	if err != nil {
++		return s, err
++	}
++	if filepath.Dir(absolute) == absolute {
++		return s, errors.New("choose a specific directory, not a filesystem root")
++	}
++	for p := absolute; ; p = filepath.Dir(p) {
++		info, e := os.Lstat(p)
++		if e != nil {
++			return s, e
++		}
++		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
++			return s, errors.New("root or parent is not an ordinary directory")
++		}
++		if !ordinary(p) {
++			return s, errors.New("root or parent is a reparse point")
++		}
++		if filepath.Dir(p) == p {
++			break
++		}
++	}
++	err = filepath.WalkDir(absolute, func(path string, d fs.DirEntry, e error) error {
++		if e != nil {
++			return e
++		}
++		if path == absolute {
++			return nil
++		}
++		if strings.HasPrefix(d.Name(), ".") || d.Type()&os.ModeSymlink != 0 || !ordinary(path) {
++			if d.IsDir() {
++				return filepath.SkipDir
++			}
++			return nil
++		}
++		info, e := d.Info()
++		if e != nil {
++			return e
++		}
++		if !info.IsDir() && !info.Mode().IsRegular() {
++			return nil
++		}
++		relative, e := filepath.Rel(absolute, path)
++		if e != nil {
++			return e
++		}
++		relative = filepath.ToSlash(relative)
++		if len(relative) > 1024 || len(strings.Split(relative, "/")) > 32 || strings.ContainsAny(relative, "\\:\x00\r\n") {
++			if d.IsDir() {
++				return filepath.SkipDir
++			}
++			return nil
++		}
++		if len(s.Entries) >= MaxEntries {
++			s.Truncated = true
++			return filepath.SkipAll
++		}
++		size := info.Size()
++		if info.IsDir() {
++			size = 0
++		}
++		s.Entries = append(s.Entries, Entry{relative, info.IsDir(), size, info.ModTime().UTC()})
++		return nil
++	})
++	return s, err
++}
+diff --git a/server/internal/localtools/snapshot_test.go b/server/internal/localtools/snapshot_test.go
+new file mode 100644
+index 0000000..cc272d3
+--- /dev/null
++++ b/server/internal/localtools/snapshot_test.go
+@@ -0,0 +1,36 @@
++package localtools
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestScanOnlyMetadata(t *testing.T) {
++	root := t.TempDir()
++	if e := os.Mkdir(filepath.Join(root, "folder"), 0700); e != nil {
++		t.Fatal(e)
++	}
++	for _, p := range []string{"folder/file.txt", ".private"} {
++		if e := os.WriteFile(filepath.Join(root, p), []byte("content"), 0600); e != nil {
++			t.Fatal(e)
++		}
++	}
++	_ = os.Symlink(filepath.Join(root, "folder"), filepath.Join(root, "link"))
++	s, e := Scan(root, "test")
++	if e != nil {
++		t.Fatal(e)
++	}
++	if len(s.Entries) != 2 || s.Entries[0].Path != "folder" || !s.Entries[0].Directory || s.Entries[1].Size != 7 {
++		t.Fatalf("unexpected: %+v", s)
++	}
++}
++func TestScanRejectsRoot(t *testing.T) {
++	root := t.TempDir()
++	for filepath.Dir(root) != root {
++		root = filepath.Dir(root)
++	}
++	if _, e := Scan(root, "test"); e == nil {
++		t.Fatal("accepted filesystem root")
++	}
++}
+diff --git a/server/internal/webui/static/app.js b/server/internal/webui/static/app.js
+index 1865c01..4a62593 100644
+--- a/server/internal/webui/static/app.js
++++ b/server/internal/webui/static/app.js
+@@ -1,6 +1,6 @@
+ 'use strict';
+ const $=s=>document.querySelector(s), E=(tag,attrs={},...children)=>{const n=document.createElement(tag);for(const [k,v] of Object.entries(attrs)){if(k==='class')n.className=v;else if(k==='on')Object.entries(v).forEach(([ev,fn])=>n.addEventListener(ev,fn));else if(k==='checked')n.checked=v;else if(v!==undefined&&v!==false)n.setAttribute(k,v===true?'':v)}for(const c of children.flat(Infinity))if(c!==null&&c!==undefined)n.append(c instanceof Node?c:document.createTextNode(String(c)));return n};
+-const pages=[['overview','◫','Обзор'],['agents','▣','Рабочие станции'],['groups','▦','Группы'],['jobs','◷','Задания'],['templates','▤','Шаблоны'],['alerts','◇','Оповещения'],['users','♙','Пользователи','admin'],['audit','≡','Журнал аудита','admin']];
++const pages=[['overview','◫','Обзор'],['agents','▣','Рабочие станции'],['groups','▦','Группы'],['jobs','◷','Задания'],['templates','▤','Шаблоны'],['alerts','◇','Оповещения'],['applications','▧','Программы','admin'],['files','▱','Файлы','admin'],['maintenance','▤','Обновления','admin'],['users','♙','Пользователи','admin'],['audit','≡','Журнал аудита','admin']];
+ const pagePath = id => id === 'overview' ? '/' : '/' + id;
+ const kinds={collect_telemetry:'Сбор телеметрии',health_check:'Проверка состояния',inventory_summary:'Инвентаризация ПО'}, states={online:'В сети',offline:'Не в сети',queued:'В очереди',leased:'Получено',running:'Выполняется',succeeded:'Успешно',failed:'Ошибка',timed_out:'Тайм-аут',cancelled:'Отменено'};let me=null, page='overview', source=null, seq=0, timer=null, filter='', statusFilter='', eventFeed=[], toastTimer;
+ const date=x=>x?new Date(x).toLocaleString('ru-RU'):'—', short=x=>String(x||'').slice(0,8), pct=x=>Number.isFinite(x)?x.toFixed(1)+'%':'—', admin=()=>me?.role==='admin', operator=()=>['admin','operator'].includes(me?.role);
+@@ -14,7 +14,7 @@ function close(){if($('#modal').open)$('#modal').close()}
+ function field(label,name,type='text',value='',opts={}){return E('label',{},label,E('input',{name,type,value,...opts}))}
+ function selectField(label,name,items){return E('label',{},label,E('select',{name},items.map(([v,t])=>E('option',{value:v},t))))}
+ function form(fields,submit,text='Сохранить'){const f=E('form',{class:'stack'},fields,E('button',{class:'primary'},text));f.addEventListener('submit',async ev=>{ev.preventDefault();const b=f.querySelector('button.primary');b.disabled=true;try{await submit(new FormData(f));close();notify('Изменения сохранены');render()}catch(e){notify(e.message)}finally{b.disabled=false}});return f}
+-function showLogin(){me=null;seq++;source?.close();source=null;clearTimeout(timer);timer=null;eventFeed=[];$('#shell').hidden=true;$('#login').hidden=false;document.title='Вход — Station';close()}
++function showLogin(){clearMaintenance();me=null;seq++;source?.close();source=null;clearTimeout(timer);timer=null;eventFeed=[];$('#shell').hidden=true;$('#login').hidden=false;document.title='Вход — Station';close()}
+ async function start(){try{me=await api('/auth/me');$('#login').hidden=true;$('#shell').hidden=false;$('#who').replaceChildren(E('strong',{},me.username),E('div',{class:'muted'},me.role));buildNavigation();showLocation();connect()}catch(e){showLogin();if(e.status!==401)$('#login-error').textContent='Сервер недоступен: '+e.message}}
+ $('#login-form').addEventListener('submit',async e=>{e.preventDefault();const f=new FormData(e.target);$('#login-error').textContent='';try{await api('/auth/login','POST',Object.fromEntries(f));e.target.reset();await start()}catch(e){$('#login-error').textContent=e.message}});
+ $('#logout').addEventListener('click',async()=>{try{await api('/auth/logout','POST',{});showLogin()}catch(e){notify(e.message)}});$('#refresh').addEventListener('click',()=>render());
+@@ -133,4 +133,34 @@ views.templates=async()=>{const t=await api('/templates');return E('div',{},tool
+ views.alerts=async()=>{const a=await api('/alerts');return panel('История пороговых оповещений',table(['Станция','Метрика','Значение / порог','Время','Статус'],a.map(x=>[link(x.hostname,()=>agentDetails(x.agent_id)),x.metric.toUpperCase(),pct(x.value)+' / '+pct(x.threshold),date(x.created_at),x.acknowledged_at?'Принято '+date(x.acknowledged_at):operator()?button('Принять',async()=>{await api('/alerts/'+x.id+'/ack','POST',{});render()}):'Новое']))) };
+ views.users=async()=>{const u=await api('/users');return E('div',{},toolbar(E('span',{class:'spacer'}),button('Добавить пользователя',()=>modal('Новый пользователь',form([field('Имя','username','text','',{required:true}),field('Пароль (14–72 символа ASCII)','password','password','',{required:true,minlength:14,maxlength:72}),selectField('Роль','role',[['viewer','Наблюдатель'],['operator','Оператор'],['admin','Администратор']])],f=>api('/users','POST',Object.fromEntries(f)))),'primary')),panel('Пользователи и роли',table(['Имя','Роль','Статус','Действия'],u.map(x=>[x.username,x.role,badge(x.active?'online':'offline'),x.active&&x.id!==me.id?button('Отключить',async()=>{if(confirm('Отключить пользователя?')){await api('/users/'+x.id,'DELETE');render()}},'danger'):null]))))};
+ views.audit=async()=>{const a=await api('/audit');return panel('Последние 200 действий',table(['Время','Пользователь / агент','Действие','Объект'],a.map(x=>[date(x.created_at),x.username||short(x.actor),x.action,x.target])))};
++// Maintenance imports live only in browser memory; discard them at logout.
++let filePanes=[null,null], fileLocations=['',''], auditReports=[];
++function clearMaintenance(){filePanes=[null,null];fileLocations=['',''];auditReports=[];}
++async function readMaintenanceJSON(file){if(!file||file.size>4*1024*1024)throw Error('Максимальный размер JSON — 4 МиБ');return JSON.parse((await file.text()).replace(/^\uFEFF/,''));}
++function pickFile(inputLabel,attributes,read){const input=E('input',{type:'file',...attributes});input.addEventListener('change',async()=>{input.disabled=true;const actor=me?.id;try{const result=await read(input.files);if(me?.id!==actor||!admin())return;return result}catch(e){notify(e.message)}finally{input.value='';input.disabled=false}});return E('label',{class:'maintenance-picker'},inputLabel,input)}
++function humanSize(n){if(n<1024)return n+' Б';if(n<1048576)return (n/1024).toFixed(1)+' КиБ';if(n<1073741824)return (n/1048576).toFixed(1)+' МиБ';return (n/1073741824).toFixed(1)+' ГиБ'}
++views.files=async()=>{
++  if(!admin())return empty('Требуются права администратора');
++  function pane(i){
++    const body=E('div',{class:'file-body'}),label=E('div',{class:'file-path'}),search=E('input',{placeholder:'Поиск в текущей папке','aria-label':'Поиск файлов'}),sort=E('select',{'aria-label':'Сортировка'},[['name','Имя'],['size','Размер'],['date','Дата']].map(([value,t])=>E('option',{value},t)));
++    function draw(){const snap=filePanes[i],path=fileLocations[i];label.textContent=snap?snap.label+' / '+path:'Каталог не выбран';if(!snap){body.replaceChildren(empty('Выберите папку или импортируйте снимок JSON'));return;}const items=maintenanceData.children(snap,path,search.value,sort.value);const rows=items.map(e=>{const name=e.path.split('/').at(-1);return [e.directory?link('▸ '+name,()=>{fileLocations[i]=e.path;search.value='';draw()}):E('span',{title:name},name),e.directory?'Каталог':humanSize(e.size),date(e.modified)]});if(path)rows.unshift([link('↰ ..',()=>{fileLocations[i]=path.split('/').slice(0,-1).join('/');search.value='';draw()}),'','']);body.replaceChildren(E('p',{class:'muted'},'Снимок: '+date(snap.created)+(snap.truncated?' · Ограничен по количеству записей':'')),table(['Имя','Размер','Изменён'],rows),E('small',{},items.length+' записей в папке'));}
++    function set(snap){filePanes[i]=snap;fileLocations[i]='';search.value='';draw()}
++    const actor=me?.id;
++    search.addEventListener('input',draw);sort.addEventListener('change',draw);
++    draw();return panel(i===0?'Левая панель':'Правая панель',E('div',{class:'maintenance-picks'},pickFile('Импорт снимка JSON',{accept:'.json,application/json'},async files=>{const snap=maintenanceData.snapshot(await readMaintenanceJSON(files[0]));if(admin()&&me?.id===actor)set(snap)}),pickFile('Каталог этого компьютера',{webkitdirectory:true,multiple:true},files=>{if(admin()&&me?.id===actor)set(maintenanceData.fromFiles(files))})),E('div',{class:'actions'},button('Корень',()=>{fileLocations[i]='';search.value='';draw()}),button('Очистить',()=>{filePanes[i]=null;fileLocations[i]='';draw()})),label,E('div',{class:'file-controls'},search,sort),body);
++  }
++  return E('div',{},panel('Двухпанельный обозреватель',E('p',{},'Импортируйте снимки каталогов со станций или выберите локальную папку. Видны только имена, размеры и даты. Это не подключение к удалённой файловой системе; содержимое файлов не передаётся.')),E('div',{class:'file-panels'},pane(0),pane(1)));
++};
++views.applications=async()=>{
++  if(!admin())return empty('Требуются права администратора');
++  const agents=await api('/agents/'),body=E('div'),select=E('select',{'aria-label':'Рабочая станция'},agents.map(a=>E('option',{value:a.id},a.hostname)));
++  let request=0;async function load(){const token=++request,id=select.value;if(!id){body.replaceChildren(empty('Нет станций'));return;}body.replaceChildren(empty('Загрузка…'));try{const inv=await api('/agents/'+encodeURIComponent(id)+'/inventory');if(token!==request)return;const items=Array.isArray(inv?.result?.items)?inv.result.items:[];const search=E('input',{placeholder:'Поиск установленного ПО','aria-label':'Поиск ПО'}),list=E('div');function draw(){list.replaceChildren(table(['Программа'],items.filter(x=>String(x).toLocaleLowerCase().includes(search.value.toLocaleLowerCase())).map(x=>[String(x)])))}search.addEventListener('input',draw);draw();body.replaceChildren(E('p',{class:'muted'},'Инвентаризация: '+date(inv?.at)),button('Запросить инвентаризацию',()=>jobForm([id],[],'inventory_summary'),'primary'),search,list);}catch(e){if(token===request)body.replaceChildren(empty(e.message));}}
++  select.addEventListener('change',load);await load();return E('div',{},panel('Установленное программное обеспечение',select,body),panel('Локальное управление программами',E('p',{},'station-local apps — отдельная интерактивная утилита на рабочей станции. Запуск разрешён только по локальному списку, закрытие — только для процессов, запущенных этой сессией, после подтверждения. Удалённых кнопок запуска и завершения произвольных процессов нет.'),E('pre',{class:'result'},'station-local apps -catalog apps.json\nlist\nopen editor\nclose editor')));
++};
++views.maintenance=async()=>{
++  if(!admin())return empty('Требуются права администратора');
++  const body=E('div');function draw(){body.replaceChildren(table(['Пакет','SHA-256','Проверен локально','Статус'],auditReports.map(r=>[r.id,E('code',{title:r.sha256},r.sha256),date(r.checked_at),'Хеш совпал (по импортированному отчёту)'])))}draw();const actor=me?.id;
++  return E('div',{},panel('Проверка обновлений',E('p',{},'Импортируйте JSON из patchcheck. Отчёт не подписан и не подтверждён сервером; совпадение хеша не подтверждает издателя. Проверка Authenticode и установка выполняются локально штатными средствами.'),pickFile('Отчёт patchcheck',{accept:'.json,application/json'},async files=>{const report=maintenanceData.audit(await readMaintenanceJSON(files[0]));if(!admin()||me?.id!==actor)return;if(auditReports.length>=100)throw Error('Не более 100 отчётов за сессию');auditReports=[report,...auditReports];draw()}),button('Очистить список',()=>{auditReports=[];draw()}),body));
++};
++
+ start();
+diff --git a/server/internal/webui/static/index.html b/server/internal/webui/static/index.html
+index 41713d3..dcb6736 100644
+--- a/server/internal/webui/static/index.html
++++ b/server/internal/webui/static/index.html
+@@ -1 +1 @@
+-<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Station — управление рабочими станциями</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head><body><main id="login" class="login" hidden><section class="login-card"><div class="brand"><span class="brand-mark">S</span> Station<span class="brand-sub">CONTROL CENTER</span></div><h1>Вход в систему</h1><p>Управление инфраструктурой из одного места.</p><form id="login-form"><label>Имя пользователя<input name="username" autocomplete="username" required autofocus></label><label>Пароль<input name="password" type="password" autocomplete="current-password" required></label><button class="primary">Войти</button><p id="login-error" role="alert"></p></form></section></main><div id="shell" class="shell" hidden><aside><div class="brand"><span class="brand-mark">S</span><div>Station<small>CONTROL CENTER</small></div></div><div class="nav-title">РАБОЧЕЕ ПРОСТРАНСТВО</div><nav id="nav"></nav><footer><div id="who"></div><button id="logout" class="quiet">Выйти</button></footer></aside><main class="workspace"><header><div><span class="eyebrow">ИНФРАСТРУКТУРА / <span id="crumb"></span></span><h1 id="page-title"></h1></div><div class="header-actions"><span id="connection" class="connection"><i></i> Подключение</span><button id="refresh">↻ Обновить</button></div></header><div id="notice" role="status" hidden></div><section id="content" aria-live="polite"></section></main></div><dialog id="modal"><form method="dialog" class="dialog-head"><h2 id="modal-title"></h2><button aria-label="Закрыть">×</button></form><div id="modal-content"></div></dialog><div id="toast" role="status" hidden></div></body></html>
++<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Station — управление рабочими станциями</title><link rel="stylesheet" href="/style.css"><script defer src="/maintenance-data.js"></script><script defer src="/app.js"></script></head><body><main id="login" class="login" hidden><section class="login-card"><div class="brand"><span class="brand-mark">S</span> Station<span class="brand-sub">CONTROL CENTER</span></div><h1>Вход в систему</h1><p>Управление инфраструктурой из одного места.</p><form id="login-form"><label>Имя пользователя<input name="username" autocomplete="username" required autofocus></label><label>Пароль<input name="password" type="password" autocomplete="current-password" required></label><button class="primary">Войти</button><p id="login-error" role="alert"></p></form></section></main><div id="shell" class="shell" hidden><aside><div class="brand"><span class="brand-mark">S</span><div>Station<small>CONTROL CENTER</small></div></div><div class="nav-title">РАБОЧЕЕ ПРОСТРАНСТВО</div><nav id="nav"></nav><footer><div id="who"></div><button id="logout" class="quiet">Выйти</button></footer></aside><main class="workspace"><header><div><span class="eyebrow">ИНФРАСТРУКТУРА / <span id="crumb"></span></span><h1 id="page-title"></h1></div><div class="header-actions"><span id="connection" class="connection"><i></i> Подключение</span><button id="refresh">↻ Обновить</button></div></header><div id="notice" role="status" hidden></div><section id="content" aria-live="polite"></section></main></div><dialog id="modal"><form method="dialog" class="dialog-head"><h2 id="modal-title"></h2><button aria-label="Закрыть">×</button></form><div id="modal-content"></div></dialog><div id="toast" role="status" hidden></div></body></html>
+diff --git a/server/internal/webui/static/maintenance-data.js b/server/internal/webui/static/maintenance-data.js
+new file mode 100644
+index 0000000..f524a19
+--- /dev/null
++++ b/server/internal/webui/static/maintenance-data.js
+@@ -0,0 +1,46 @@
++'use strict';
++// Import only metadata. No file contents, agent requests, storage, or upload.
++const maintenanceData = (() => {
++  const maxEntries = 5000;
++  const validPath = p => typeof p === 'string' && p.length > 0 && p.length <= 1024 &&
++    !/[\\:\x00-\x1f\x7f]/.test(p) && p.split('/').length <= 32 &&
++    p.split('/').every(v => v && v !== '.' && v !== '..');
++  const validDate = x => typeof x === 'string' && x.length <= 40 && Number.isFinite(Date.parse(x));
++  function snapshot(x) {
++    if (!x || x.format !== 'station-files-v1' || typeof x.label !== 'string' || !x.label.trim() || x.label.length > 100 || !validDate(x.created) || !Array.isArray(x.entries) || x.entries.length > maxEntries || typeof x.truncated !== 'boolean') throw Error('Некорректный снимок файлов');
++    const entries = new Map();
++    for (const e of x.entries) {
++      if (!e || !validPath(e.path) || typeof e.directory !== 'boolean' || !Number.isSafeInteger(e.size) || e.size < 0 || !validDate(e.modified) || entries.has(e.path)) throw Error('Некорректная запись снимка');
++      entries.set(e.path, {path:e.path, directory:e.directory, size:e.directory?0:e.size, modified:e.modified});
++    }
++    for (const p of entries.keys()) {
++      const pos=p.lastIndexOf('/');
++      if (pos>=0 && !entries.get(p.slice(0,pos))?.directory) throw Error('В снимке отсутствует родительский каталог');
++    }
++    return {label:x.label, created:x.created, entries:[...entries.values()], truncated:x.truncated};
++  }
++  function fromFiles(files) {
++    if (!files.length || files.length>maxEntries) throw Error('Выберите непустой каталог, не более 5000 файлов');
++    const entries=new Map();let label='';
++    for(const f of files){
++      const parts=String(f.webkitRelativePath||'').split('/');
++      if(parts.length<2)throw Error('Требуется выбор каталога');
++      if(!label)label=parts[0];if(parts[0]!==label)throw Error('Выберите один каталог');
++      const modified=new Date(f.lastModified).toISOString();
++      for(let i=2;i<parts.length;i++){const path=parts.slice(1,i).join('/');if(!entries.has(path))entries.set(path,{path,directory:true,size:0,modified});}
++      const path=parts.slice(1).join('/');if(entries.has(path))throw Error('Повторяющийся путь');entries.set(path,{path,directory:false,size:f.size,modified});
++      if(entries.size>maxEntries)throw Error('Слишком много записей; выберите меньший каталог');
++    }
++    return snapshot({format:'station-files-v1',label,created:new Date().toISOString(),entries:[...entries.values()],truncated:false});
++  }
++  function audit(x) {
++    if(!x || x.format!=='station-patch-audit-v1'||typeof x.id!=='string'||!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(x.id)||typeof x.sha256!=='string'||!/^[0-9a-f]{64}$/.test(x.sha256)||!validDate(x.checked_at)||x.integrity!=='match')throw Error('Некорректный отчёт patchcheck');
++    return {id:x.id,sha256:x.sha256,checked_at:x.checked_at};
++  }
++  function children(s,path,search,sort) {
++    const prefix=path?path+'/':'';
++    return s.entries.filter(e=>e.path.startsWith(prefix)&&!e.path.slice(prefix.length).includes('/')&&e.path.slice(prefix.length).toLocaleLowerCase().includes(search.toLocaleLowerCase())).sort((a,b)=>Number(b.directory)-Number(a.directory)||(sort==='size'?b.size-a.size:sort==='date'?Date.parse(b.modified)-Date.parse(a.modified):0)||a.path.localeCompare(b.path,'ru'));
++  }
++  return {snapshot,fromFiles,audit,children};
++})();
++if(typeof module!=='undefined')module.exports=maintenanceData;
+diff --git a/server/internal/webui/static/style.css b/server/internal/webui/static/style.css
+index f021be9..534c127 100644
+--- a/server/internal/webui/static/style.css
++++ b/server/internal/webui/static/style.css
+@@ -198,3 +198,6 @@ dialog:has(.enrollment) .dialog-head button {
+     border-top: 1px dashed #51647d;
+   }
+ }
++
++/* Two independent, metadata-only file panes */
++.file-panels{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.file-panels .panel{min-width:0}.file-path{margin:12px 0;padding:8px;background:var(--bg);border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere;color:var(--accent)}.file-controls,.maintenance-picks{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;margin:12px 0}.maintenance-picker{margin:8px 0;min-width:0}.maintenance-picker input{max-width:100%;font-size:12px}.file-body{min-height:180px;max-height:65vh;overflow:auto}.file-body td{max-width:230px}.file-body p{margin:8px 0}aside nav{overflow-y:auto;min-height:0}@media(max-width:1000px){.file-panels{grid-template-columns:1fr}}@media(max-width:700px){aside nav{overflow-y:visible}.file-controls,.maintenance-picks{grid-template-columns:1fr}}
+diff --git a/server/internal/webui/web.go b/server/internal/webui/web.go
+index a726060..7187f84 100644
+--- a/server/internal/webui/web.go
++++ b/server/internal/webui/web.go
+@@ -15,14 +15,14 @@ func Handler() http.Handler {
+ 	h := http.FileServer(http.FS(root))
+ 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		switch r.URL.Path {
+-		case "/app.js", "/style.css":
++		case "/app.js", "/style.css", "/maintenance-data.js":
+ 			w.Header().Set("Cache-Control", "no-cache")
+ 			h.ServeHTTP(w, r)
+ 			return
+ 		}
+ 		path := strings.TrimSuffix(r.URL.Path, "/")
+ 		switch path {
+-		case "", "/agents", "/groups", "/jobs", "/templates", "/alerts", "/users", "/audit":
++		case "", "/agents", "/groups", "/jobs", "/templates", "/alerts", "/users", "/audit", "/applications", "/files", "/maintenance":
+ 		default:
+ 			http.NotFound(w, r)
+ 			return
+diff --git a/server/internal/webui/web_test.go b/server/internal/webui/web_test.go
+index dfd4880..4872005 100644
+--- a/server/internal/webui/web_test.go
++++ b/server/internal/webui/web_test.go
+@@ -9,7 +9,7 @@ import (
+ 
+ func TestSectionURLsServeTheDashboard(t *testing.T) {
+ 	handler := Handler()
+-	for _, path := range []string{"/", "/agents", "/groups", "/jobs", "/templates", "/alerts", "/users", "/audit"} {
++	for _, path := range []string{"/", "/agents", "/groups", "/jobs", "/templates", "/alerts", "/users", "/audit", "/applications", "/files", "/maintenance"} {
+ 		t.Run(path, func(t *testing.T) {
+ 			response := httptest.NewRecorder()
+ 			handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+diff --git a/server/scripts/maintenance-data.test.cjs b/server/scripts/maintenance-data.test.cjs
+new file mode 100644
+index 0000000..d76a1d0
+--- /dev/null
++++ b/server/scripts/maintenance-data.test.cjs
+@@ -0,0 +1,19 @@
++const assert = require('node:assert/strict');
++const d = require('../internal/webui/static/maintenance-data.js');
++const now = '2026-12-13T12:00:00Z';
++const dir = {path:'Documents',directory:true,size:0,modified:now};
++const file = {path:'Documents/report.txt',directory:false,size:120,modified:now};
++const source = {format:'station-files-v1',label:'Station 1',created:now,entries:[dir,file],truncated:false};
++const snapshot = d.snapshot(source);
++assert.equal(d.children(snapshot,'','','name')[0].path,'Documents');
++assert.equal(d.children(snapshot,'Documents','report','size')[0].size,120);
++assert.equal(d.children(snapshot,'Documents','missing','name').length,0);
++for (const path of ['../test','Documents/../test','/etc/passwd','C:/Users','Documents\\test','a//b','./b']) assert.throws(()=>d.snapshot({...source,entries:[{...file,path}]}));
++assert.throws(()=>d.snapshot({...source,entries:[file]}));
++assert.throws(()=>d.snapshot({...source,entries:[dir,dir]}));
++assert.throws(()=>d.snapshot({...source,entries:[{...file,size:-1}]}));
++const selected = d.fromFiles([{webkitRelativePath:'Public/docs/a.txt',size:5,lastModified:Date.parse(now)}]);
++assert.equal(selected.label,'Public');assert.equal(selected.entries.length,2);
++assert.equal(d.audit({format:'station-patch-audit-v1',id:'vendor',sha256:'a'.repeat(64),checked_at:now,integrity:'match'}).id,'vendor');
++assert.throws(()=>d.audit({format:'station-patch-audit-v1',id:'vendor',sha256:'a'.repeat(63),checked_at:now,integrity:'match'}));
++console.log('Maintenance data tests passed');
