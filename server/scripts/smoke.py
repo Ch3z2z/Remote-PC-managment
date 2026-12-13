@@ -1,10 +1,12 @@
 """Exercise the local Station stack with a simulated diagnostic agent."""
 
+import io
 import json
 import os
 import urllib.error
 import urllib.request
 import uuid
+import zipfile
 from datetime import datetime, timedelta, timezone
 from http.cookiejar import CookieJar
 
@@ -52,7 +54,11 @@ def main():
     call("POST", logout, {}, status=403, opener=browser)
 
     downloads = "/api/v1/agent-downloads/"
+    bundles = "/api/v1/agent-bundles/"
     call("GET", downloads + "linux-amd64", status=401)
+    call("POST", bundles + "linux-amd64", {}, BROWSER, status=401)
+    call("POST", bundles + "linux-amd64", {}, {**BROWSER, "Origin": "https://invalid.example"}, status=403, opener=browser)
+    enrollment_tokens = []
     for target, filename, magic in (
         ("windows-amd64", "station-agent.exe", b"MZ"),
         ("linux-amd64", "station-agent", b"\x7fELF"),
@@ -60,13 +66,26 @@ def main():
         with browser.open(request("GET", downloads + target), timeout=10) as binary:
             assert binary.headers.get_filename() == filename
             assert binary.read(len(magic)) == magic
+        with browser.open(request("POST", bundles + target, {}, BROWSER), timeout=15) as response:
+            assert response.headers.get_filename() == f"station-agent-{target}.zip"
+            assert "no-store" in response.headers["Cache-Control"]
+            with zipfile.ZipFile(io.BytesIO(response.read())) as archive:
+                assert archive.namelist() == [filename, "station-agent.json", "START.txt"]
+                assert (archive.getinfo(filename).external_attr >> 16) & 0o111
+                assert (archive.getinfo("station-agent.json").external_attr >> 16) & 0o777 == 0o600
+                with archive.open(filename) as executable:
+                    assert executable.read(len(magic)) == magic
+                config = json.loads(archive.read("station-agent.json"))
+                assert config["server_url"] == ORIGIN
+                assert len(config["enrollment_token"]) == 64
+                enrollment_tokens.append(config["enrollment_token"])
+    assert len(set(enrollment_tokens)) == 2
 
     api_login = call("POST", login, credentials)
     user = {"Authorization": "Bearer " + api_login["access_token"]}
     suffix = uuid.uuid4().hex[:8]
-    enrollment = call("POST", "/api/v1/enrollments", {}, user)
     registration = {"hostname": "smoke-" + suffix, "os_info": {}, "protocol_version": 2}
-    enrollment_header = {"X-Enrollment-Token": enrollment["token"]}
+    enrollment_header = {"X-Enrollment-Token": enrollment_tokens[-1]}
     register = "/api/v1/agents/register"
     agent = call("POST", register, registration, enrollment_header, 201)
     call("POST", register, registration, enrollment_header, 401)

@@ -17,7 +17,6 @@ import (
 	"path/filepath"
 	"rmm.local/server/internal/diagnostics"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -123,13 +122,20 @@ func (c *client) job(ctx context.Context) error {
 	return update(state, result)
 }
 func run(ctx context.Context) error {
-	base := strings.TrimRight(os.Getenv("RMM_URL"), "/")
+	config, e := loadAgentConfig()
+	if e != nil {
+		return e
+	}
+	base := config.ServerURL
 	u, e := url.Parse(base)
 	if e != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
-		return errors.New("set RMM_URL to the server origin")
+		return errors.New("set the server origin in station-agent.json or RMM_URL")
 	}
 	if u.Scheme != "https" && (u.Scheme != "http" || (u.Hostname() != "localhost" && u.Hostname() != "127.0.0.1" && u.Hostname() != "::1")) {
 		return errors.New("HTTPS required except loopback")
+	}
+	if config.RequireMTLS && u.Scheme != "https" {
+		return errors.New("an mTLS enrollment requires HTTPS")
 	}
 	c := client{base: base}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -137,22 +143,24 @@ func run(ctx context.Context) error {
 	c.http = &http.Client{Transport: transport, Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	defer c.http.CloseIdleConnections()
 	path := os.Getenv("RMM_STATE")
-	if path == "" {
+	defaultState := path == ""
+	if defaultState {
 		dir, e := os.UserConfigDir()
 		if e != nil {
 			return e
 		}
 		path = filepath.Join(dir, "station-agent", "identity.json")
 	}
-	b, e := os.ReadFile(path)
-	if e == nil {
-		if json.Unmarshal(b, &c.id) != nil || c.id.URL != base || c.id.ID == "" || c.id.Token == "" {
-			return errors.New("invalid identity or server mismatch; review state file")
-		}
-	} else if os.IsNotExist(e) {
-		enroll := os.Getenv("RMM_ENROLLMENT")
+	c.id, e = readAgentIdentity(path, base)
+	if e == nil && defaultState && config.RequireMTLS && c.id.Certificate == "" {
+		// Keep the pre-mTLS identity available for rollback and reuse the new one on restart.
+		path = filepath.Join(filepath.Dir(path), "identity-mtls.json")
+		c.id, e = readAgentIdentity(path, base)
+	}
+	if os.IsNotExist(e) {
+		enroll := config.EnrollmentToken
 		if len(enroll) != 64 {
-			return errors.New("set one-time RMM_ENROLLMENT for first run")
+			return errors.New("first run requires an enrollment token; download a new archive or set RMM_ENROLLMENT")
 		}
 		if e = os.MkdirAll(filepath.Dir(path), 0700); e != nil {
 			return e
@@ -177,6 +185,9 @@ func run(ctx context.Context) error {
 			}
 			e = validateIdentity(c.id)
 		}
+		if e == nil && config.RequireMTLS && c.id.Certificate == "" {
+			e = errors.New("server did not issue the required client certificate; check the Station mTLS setup")
+		}
 		if e == nil {
 			e = json.NewEncoder(f).Encode(c.id)
 		}
@@ -193,11 +204,14 @@ func run(ctx context.Context) error {
 		}
 		os.Unsetenv("RMM_ENROLLMENT")
 		log.Print("agent enrolled")
-	} else {
+	} else if e != nil {
 		return e
 	}
 	if e := validateIdentity(c.id); e != nil {
 		return e
+	}
+	if config.RequireMTLS && c.id.Certificate == "" {
+		return errors.New("existing agent identity was enrolled without mTLS; use a new RMM_STATE and a fresh archive")
 	}
 	if c.id.Certificate != "" {
 		certificate, e := c.id.keyPair()

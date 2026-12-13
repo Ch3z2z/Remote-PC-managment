@@ -6,6 +6,8 @@ Browser: POST `/auth/login` with JSON username/password, header `X-RMM-Browser: 
 
 Agent binaries are available to administrators at `/api/v1/agent-downloads/windows-amd64` and `/api/v1/agent-downloads/linux-amd64` in the Docker deployment. With [agent mTLS](AGENT-MTLS.md) enabled, enrollment requires `certificate_request` (PEM CSR) and returns `client_certificate` (PEM). To renew, an authenticated agent sends a new CSR to `POST /api/v2/agent/certificate` over mTLS. Read the public agent CA at `/agent-ca.crt`.
 
+`POST /api/v1/agent-bundles/{target}` returns a ZIP containing the binary, `station-agent.json` and launch instructions. Valid targets are `windows-amd64` and `linux-amd64`. This administrator endpoint creates a new single-use enrollment token valid for 10 minutes. Same-origin browser requests use the session cookie and `X-RMM-Browser: 1`. Treat the archive as a credential until the first registration or token expiry.
+
 | Method | Path | Minimum role | Description |
 |---|---|---|---|
 | GET | /overview | viewer | counts |
