@@ -102,6 +102,8 @@ func (c *client) renewCertificate(ctx context.Context, path string) error {
 	}
 	c.certificate.Store(pair)
 	c.http.CloseIdleConnections()
+	// Stop using the TLS session authenticated with the old certificate.
+	c.closeSocket()
 	return nil
 }
 

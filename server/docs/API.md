@@ -25,7 +25,7 @@
 | POST | /api/v2/agent/jobs/claim | агент v2: один lease либо null |
 | POST | /api/v2/agent/jobs/{target}/state | агент v2: lease_id, state, result |
 | GET | /api/v1/events | SSE, заголовок Bearer |
-| GET | /ws/agent | handshake WebSocket v1, sysinfo/pong/heartbeat |
+| GET | /ws/agent | WebSocket: v1 sysinfo/pong/heartbeat; Go v2 request/reply (см. API-v2.md) |
 | GET | /healthz, /readyz | liveness, readiness |
 
 ## Задания v2

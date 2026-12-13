@@ -454,11 +454,10 @@ func (a API) ws(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithCancel(a.Root)
 	defer cancel()
-	v, e := a.Agents.Verify(ctx, x.ID, x.Token)
+	_, e = a.Agents.Verify(ctx, x.ID, x.Token)
 	if e != nil {
 		return
 	}
-	_ = v
 	if e = a.Agents.Touch(ctx, x.ID); e != nil {
 		return
 	}
@@ -494,11 +493,36 @@ func (a API) ws(w http.ResponseWriter, r *http.Request) {
 		if e != nil || !ok {
 			return
 		}
-		if msg.Type != "sysinfo" && msg.Type != "pong" && msg.Type != "heartbeat" {
+		if msg.Type != "sysinfo" && msg.Type != "pong" && msg.Type != "heartbeat" && msg.Type != "v2_request" {
 			continue
 		}
 		if a.AgentCA != nil && a.agentCertificate(r, x.ID) != nil {
 			return
+		}
+		if msg.Type == "v2_request" {
+			// Recheck the identity and protocol version on each request. The
+			// station may have been disabled after the connection was opened.
+			requestCtx, stop := context.WithTimeout(ctx, 10*time.Second)
+			v, e := a.Agents.Verify(requestCtx, x.ID, x.Token)
+			if e != nil || v < 2 {
+				stop()
+				return
+			}
+			// Share the REST per-agent quota; switching transports must not
+			// grant another independent quota.
+			ok, e = a.Auth.Limit(requestCtx, "agent:"+x.ID, int64(a.Config.AgentRate), time.Minute)
+			if e != nil || !ok {
+				stop()
+				return
+			}
+			reply := a.wsV2(requestCtx, x.ID, msg.Payload)
+			stop()
+			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if conn.WriteJSON(reply) != nil {
+				return
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(a.Config.Heartbeat + 5*time.Second))
+			continue
 		}
 		if e = a.Agents.Touch(ctx, x.ID); e != nil {
 			return

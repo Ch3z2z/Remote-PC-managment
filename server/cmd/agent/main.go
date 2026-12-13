@@ -41,6 +41,7 @@ type client struct {
 	http        *http.Client
 	id          identity
 	certificate atomic.Pointer[tls.Certificate]
+	socket      socketTransport
 }
 
 func (c *client) call(ctx context.Context, path string, body any, extra map[string]string, out any) error {
@@ -79,16 +80,15 @@ func (c *client) heartbeat(ctx context.Context) error {
 	if e != nil {
 		return e
 	}
-	return c.call(ctx, "/api/v1/agents/"+c.id.ID+"/heartbeat", map[string]any{"sysinfo": s}, nil, nil)
+	return c.wsCall(ctx, "telemetry", s, nil)
 }
 func (c *client) job(ctx context.Context) error {
 	var l *lease
-	if e := c.call(ctx, "/api/v2/agent/jobs/claim", struct{}{}, nil, &l); e != nil || l == nil {
+	if e := c.wsCall(ctx, "job_claim", struct{}{}, &l); e != nil || l == nil {
 		return e
 	}
-	p := "/api/v2/agent/jobs/" + l.ID + "/state"
 	update := func(state string, result any) error {
-		return c.call(ctx, p, map[string]any{"lease_id": l.Lease, "state": state, "result": result}, nil, nil)
+		return c.wsCall(ctx, "job_state", map[string]any{"target_id": l.ID, "lease_id": l.Lease, "state": state, "result": result}, nil)
 	}
 	if e := update("running", nil); e != nil {
 		return e
@@ -105,7 +105,7 @@ func (c *client) job(ctx context.Context) error {
 	case "collect_telemetry":
 		result, e = diagnostics.Collect(work)
 		if e == nil {
-			e = c.call(work, "/api/v1/agents/"+c.id.ID+"/heartbeat", map[string]any{"sysinfo": result}, nil, nil)
+			e = c.wsCall(work, "telemetry", result, nil)
 		}
 	default:
 		e = errors.New("unsupported fixed operation")
@@ -146,6 +146,7 @@ func run(ctx context.Context) error {
 	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetClientCertificate: c.getCertificate}
 	c.http = &http.Client{Transport: transport, Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	defer c.http.CloseIdleConnections()
+	defer c.closeSocket()
 	path := os.Getenv("RMM_STATE")
 	defaultState := path == ""
 	if defaultState {
