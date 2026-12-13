@@ -120,7 +120,7 @@ func (l *Local) Execute(q Request) Result {
 			r.Error = "disabled"
 			return r
 		}
-		// Only new .txt files in a locally enabled, dedicated directory. No replace,
+		// Only new supported documents in a locally enabled, dedicated directory. No replace,
 		// chmod, command execution, or interpretation of uploaded contents.
 		if !time.Now().Before(q.Expires) {
 			r.Error = "expired"
@@ -135,7 +135,8 @@ func (l *Local) Execute(q Request) Result {
 			}
 			return r
 		}
-		_, e = io.WriteString(f, q.Text)
+		content, _ := q.UploadContent()
+		_, e = f.Write(content)
 		if ce := f.Close(); e == nil {
 			e = ce
 		}

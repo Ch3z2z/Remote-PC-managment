@@ -1,13 +1,13 @@
 'use strict';
 // Metadata from a single live directory, never a recursive snapshot.
 const maintenanceData = (() => {
-  const maxBytes=32*1024;
+  const maxBytes=512*1024;
   const encoder=new TextEncoder();
   function validDropName(name) {
     if(typeof name!=='string'||!name.length||encoder.encode(name).length>120||/^[.]|[. ]$|[\\/:*?"<>|\p{Cc}\p{Cf}]/u.test(name))return false;
     return !/^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])$/i.test(name.split('.')[0].trim());
   }
-  function validUpload(name,size){return validDropName(name)&&/\.txt$/i.test(name)&&Number.isSafeInteger(size)&&size>=0&&size<=maxBytes;}
+  function validUpload(name,size){return validDropName(name)&&/\.(txt|csv|pdf|png|jpe?g)$/i.test(name)&&Number.isSafeInteger(size)&&size>=0&&size<=maxBytes;}
   function validText(text){return typeof text==='string'&&encoder.encode(text).length<=maxBytes&&!/[\p{Cc}]/u.test(text.replace(/[\t\r\n]/g,''));}
   function liveEntries(entries){
     if(!Array.isArray(entries)||entries.length>200)throw Error('Некорректный ответ станции');

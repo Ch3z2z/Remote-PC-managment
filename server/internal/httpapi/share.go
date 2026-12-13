@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"rmm.local/server/internal/auth"
 	"rmm.local/server/internal/share"
@@ -11,16 +13,24 @@ func (a API) shareRoutes(m *http.ServeMux) {
 	for _, op := range []string{"list", "upload"} {
 		m.HandleFunc("POST /api/v1/agents/{id}/share/"+op, a.user("admin", func(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 			var input struct {
-				Path string `json:"path"`
-				Name string `json:"name"`
-				Text string `json:"text"`
+				Path    string `json:"path"`
+				Name    string `json:"name"`
+				Text    string `json:"text"`
+				Content []byte `json:"content"`
 			}
-			if !decode(w, r, &input) {
+			if op == "upload" {
+				r.Body = http.MaxBytesReader(w, r.Body, share.MaxUploadEnvelope)
+				d := json.NewDecoder(r.Body)
+				if d.Decode(&input) != nil || d.Decode(new(any)) != io.EOF {
+					write(w, 400, map[string]string{"error": "Некорректный запрос или превышен лимит загрузки"})
+					return
+				}
+			} else if !decode(w, r, &input) {
 				return
 			}
-			q := share.Request{Requester: c.Subject, Op: op, Path: input.Path, Name: input.Name, Text: input.Text}
+			q := share.Request{Requester: c.Subject, Op: op, Path: input.Path, Name: input.Name, Text: input.Text, Content: input.Content}
 			if q.Validate() != nil {
-				write(w, 400, map[string]string{"error": "Недопустимый путь или файл; поддерживаются только текстовые .txt до 32 КиБ"})
+				write(w, 400, map[string]string{"error": "Недопустимый путь или файл; поддерживаются TXT, CSV, PDF, PNG и JPEG до 512 КиБ"})
 				return
 			}
 			ctx := r.Context()
@@ -57,7 +67,7 @@ func (a API) shareRoutes(m *http.ServeMux) {
 				return
 			}
 			if v.Error != "" {
-				msg := map[string]string{"disabled": "Доступ к StationShare или загрузка отключены на станции", "unavailable": "Каталог недоступен", "exists": "Файл уже существует", "expired": "Время запроса истекло", "invalid": "Недопустимый запрос", "denied": "Пользователь станции не разрешил доступ. Повторите запрос позже.", "consent_timeout": "Время подтверждения на станции истекло. Повторите запрос."}[v.Error]
+				msg := map[string]string{"disabled": "Просмотр или загрузка не разрешены на станции (запись только в StationShare)", "unavailable": "Каталог недоступен", "exists": "Файл уже существует", "expired": "Время запроса истекло", "invalid": "Недопустимый запрос", "denied": "Пользователь станции не разрешил доступ. Повторите запрос позже.", "consent_timeout": "Время подтверждения на станции истекло. Повторите запрос.", "scope_expired": "Разрешение на каталог истекло. Вернитесь к корню и подтвердите новый доступ."}[v.Error]
 				write(w, 409, map[string]string{"error": msg})
 				return
 			}

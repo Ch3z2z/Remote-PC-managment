@@ -1,10 +1,12 @@
 // Package share defines the opt-in, metadata-only StationShare protocol.
-// Uploads are limited to small inert text documents; there is no download,
+// Uploads are limited to bounded document/image formats; there is no download,
 // command execution, overwrite, deletion, or arbitrary filesystem access.
 package share
 
 import (
 	"errors"
+	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode"
@@ -12,10 +14,12 @@ import (
 )
 
 const (
-	MaxEntries     = 200
-	MaxTextBytes   = 32 << 10
-	MaxPending     = 64
-	RequestTimeout = 45 * time.Second
+	MaxEntries        = 200
+	MaxTextBytes      = 32 << 10 // legacy text field
+	MaxUploadBytes    = 512 << 10
+	MaxUploadEnvelope = 1 << 20
+	MaxPending        = 64
+	RequestTimeout    = 45 * time.Second
 )
 
 var (
@@ -32,6 +36,7 @@ type Request struct {
 	Path      string    `json:"path"`
 	Name      string    `json:"name,omitempty"`
 	Text      string    `json:"text,omitempty"`
+	Content   []byte    `json:"content,omitempty"`
 	Expires   time.Time `json:"expires"`
 }
 type Entry struct {
@@ -42,6 +47,7 @@ type Entry struct {
 }
 type Result struct {
 	ID            string  `json:"id"`
+	RootName      string  `json:"root_name,omitempty"`
 	Entries       []Entry `json:"entries,omitempty"`
 	Truncated     bool    `json:"truncated,omitempty"`
 	Stored        bool    `json:"stored,omitempty"`
@@ -89,8 +95,9 @@ func ValidPath(s string) bool {
 	}
 	return true
 }
-func ValidText(s string) bool {
-	if len(s) > MaxTextBytes || !utf8.ValidString(s) {
+func ValidText(s string) bool { return len(s) <= MaxTextBytes && validTextContent(s) }
+func validTextContent(s string) bool {
+	if len(s) > MaxUploadBytes || !utf8.ValidString(s) {
 		return false
 	}
 	for _, r := range s {
@@ -100,17 +107,44 @@ func ValidText(s string) bool {
 	}
 	return true
 }
+
+// UploadContent accepts only the documented bounded formats. The signature
+// check is a format check, not a malware scanner or a reason to auto-open files.
+func (r Request) UploadContent() ([]byte, bool) {
+	if !ValidName(r.Name) {
+		return nil, false
+	}
+	ext := strings.ToLower(filepath.Ext(r.Name))
+	if r.Content == nil {
+		return []byte(r.Text), (ext == ".txt" || ext == ".csv") && ValidText(r.Text)
+	}
+	if r.Text != "" || len(r.Content) > MaxUploadBytes {
+		return nil, false
+	}
+	switch ext {
+	case ".txt", ".csv":
+		return r.Content, validTextContent(string(r.Content))
+	case ".pdf":
+		return r.Content, http.DetectContentType(r.Content) == "application/pdf"
+	case ".png":
+		return r.Content, http.DetectContentType(r.Content) == "image/png"
+	case ".jpg", ".jpeg":
+		return r.Content, http.DetectContentType(r.Content) == "image/jpeg"
+	default:
+		return nil, false
+	}
+}
 func (r Request) Validate() error {
 	if !ValidPath(r.Path) {
 		return ErrInvalid
 	}
 	switch r.Op {
 	case "list":
-		if r.Name != "" || r.Text != "" {
+		if r.Name != "" || r.Text != "" || r.Content != nil {
 			return ErrInvalid
 		}
 	case "upload":
-		if !ValidName(r.Name) || !strings.HasSuffix(strings.ToLower(r.Name), ".txt") || !ValidText(r.Text) {
+		if _, ok := r.UploadContent(); !ok {
 			return ErrInvalid
 		}
 	default:
@@ -119,14 +153,14 @@ func (r Request) Validate() error {
 	return nil
 }
 func (r Result) validFor(q Request) bool {
-	if r.ID != q.ID || len(r.Entries) > MaxEntries {
+	if r.ID != q.ID || len(r.Entries) > MaxEntries || (r.RootName != "" && !ValidName(r.RootName)) {
 		return false
 	}
 	if r.Error != "" {
-		return len(r.Entries) == 0 && !r.Stored && !r.Truncated && !r.UploadAllowed && (r.Error == "unavailable" || r.Error == "disabled" || r.Error == "exists" || r.Error == "expired" || r.Error == "invalid" || r.Error == "denied" || r.Error == "consent_timeout")
+		return r.RootName == "" && len(r.Entries) == 0 && !r.Stored && !r.Truncated && !r.UploadAllowed && (r.Error == "unavailable" || r.Error == "disabled" || r.Error == "exists" || r.Error == "expired" || r.Error == "invalid" || r.Error == "denied" || r.Error == "consent_timeout" || r.Error == "scope_expired")
 	}
 	if q.Op == "upload" {
-		return r.Stored && len(r.Entries) == 0 && !r.Truncated && !r.UploadAllowed
+		return r.RootName == "" && r.Stored && len(r.Entries) == 0 && !r.Truncated && !r.UploadAllowed
 	}
 	if r.Stored {
 		return false

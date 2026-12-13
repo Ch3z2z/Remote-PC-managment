@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"rmm.local/server/internal/share"
 )
 
 // One request/reply at a time; diagnostic execution happens outside this lock.
@@ -62,7 +63,8 @@ func (c *client) openSocket(ctx context.Context) error {
 		}
 		return err
 	}
-	conn.SetReadLimit(256 << 10)
+	// Bounded share uploads arrive as base64 in a server reply.
+	conn.SetReadLimit(share.MaxUploadEnvelope)
 	deadline, _ := ctx.Deadline()
 	_ = conn.SetWriteDeadline(deadline)
 	_ = conn.SetReadDeadline(deadline)

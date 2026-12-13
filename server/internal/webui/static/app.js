@@ -145,18 +145,18 @@ views.files=async()=>{
   const active=()=>admin()&&me?.id===actor&&page==='files'&&fileState===state&&state.view===view;
   const station=E('select',{'aria-label':'Рабочая станция'},E('option',{value:''},'Выберите агента'),...agents.slice().sort((a,b)=>Number(b.status==='online')-Number(a.status==='online')||a.hostname.localeCompare(b.hostname)).map(a=>E('option',{value:a.id},a.hostname+' · '+(states[a.status]||a.status))));
   const body=E('div',{class:'file-body'}),label=E('div',{class:'file-path','aria-label':'Текущий каталог'}),status=E('p',{class:'file-status muted',role:'status'});
-  const picker=E('input',{type:'file',accept:'.txt,text/plain',multiple:true,hidden:true,'aria-label':'Отправить файлы'});
+  const picker=E('input',{type:'file',accept:'.txt,.csv,.pdf,.png,.jpg,.jpeg',multiple:true,hidden:true,'aria-label':'Отправить файлы'});
   const upload=E('button',{type:'button',class:'primary',hidden:true,on:{click:()=>picker.click()}},'Загрузить');
-  const area=E('div',{class:'file-area'},body),hint=E('p',{class:'file-hint muted',hidden:true},'Перетащите .txt до 32 КиБ в список файлов');
-  let generation=0,copying=false,ready=false,entries=[],truncated=false,uploadAllowed=false;
+  const area=E('div',{class:'file-area'},body),hint=E('p',{class:'file-hint muted',hidden:true},'Перетащите TXT, CSV, PDF, PNG или JPEG до 512 КиБ');
+  let generation=0,copying=false,ready=false,entries=[],truncated=false,uploadAllowed=false,rootName='Разрешённая папка';
   function controls(){station.disabled=copying;upload.hidden=!ready||!uploadAllowed;upload.disabled=copying;picker.disabled=!ready||!uploadAllowed||copying;hint.hidden=!ready||!uploadAllowed;area.classList.toggle('can-drop',ready&&uploadAllowed&&!copying);}
-  function dest(){return (agents.find(a=>a.id===state.agent)?.hostname||'Станция')+' / StationShare'+(state.path?'/'+state.path:'');}
+  function dest(){return (agents.find(a=>a.id===state.agent)?.hostname||'Станция')+' / '+rootName+(state.path?'/'+state.path:'');}
   function navigateFolder(path){if(copying||!active())return;state.path=path;return refresh();}
   function pathLabel(){
     const parts=(state.path||'').split('/').filter(Boolean);
     if(!state.agent){label.replaceChildren();label.hidden=true;return;}
     label.hidden=false;
-    label.replaceChildren(link('StationShare',()=>navigateFolder('')),...parts.flatMap((part,i)=>[E('span',{class:'muted','aria-hidden':'true'},'/'),link(part,()=>navigateFolder(parts.slice(0,i+1).join('/')))]));
+    label.replaceChildren(link(rootName,()=>navigateFolder('')),...parts.flatMap((part,i)=>[E('span',{class:'muted','aria-hidden':'true'},'/'),link(part,()=>navigateFolder(parts.slice(0,i+1).join('/')))]));
   }
   function draw(){
     pathLabel();controls();if(!ready)return;
@@ -173,22 +173,22 @@ views.files=async()=>{
     try{
       const data=await api('/agents/'+encodeURIComponent(id)+'/share/list','POST',{path});
       if(!active()||token!==generation)return;
-      entries=maintenanceData.liveEntries(data.entries||[]);truncated=!!data.truncated;uploadAllowed=data.upload_allowed===true;ready=true;
-      status.textContent=uploadAllowed?'':'Только просмотр';draw();
+      rootName=maintenanceData.validDropName(data.root_name)?data.root_name:'StationShare';entries=maintenanceData.liveEntries(data.entries||[]);truncated=!!data.truncated;uploadAllowed=data.upload_allowed===true;ready=true;
+      status.textContent=uploadAllowed?'':'Только просмотр · загрузка разрешена только в StationShare';draw();
     }catch(e){if(!active()||token!==generation)return;body.replaceChildren(empty(e.message));status.textContent='';controls();}
   }
   if(!agents.some(a=>a.id===state.agent)){state.agent='';state.path='';}
   station.value=state.agent||'';
-  station.addEventListener('change',()=>{if(copying)return;state.agent=station.value;state.path='';refresh()});
+  station.addEventListener('change',()=>{if(copying)return;state.agent=station.value;state.path='';rootName='Разрешённая папка';refresh()});
   async function copyFiles(files){
     if(!active()||!ready||!uploadAllowed||copying||!files.length)return;
-    if(files.length>5)throw Error('Не более пяти текстовых файлов за операцию');
+    if(files.length>5)throw Error('Не более пяти файлов за операцию');
     const id=state.agent,path=state.path||'',destination=dest(),prepared=[];
-    for(const file of files){if(!maintenanceData.validUpload(file.name,file.size))throw Error('Разрешены только .txt до 32 КиБ: '+file.name);const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(await file.arrayBuffer());if(!maintenanceData.validText(text))throw Error('Файл должен содержать обычный текст UTF-8');prepared.push({name:file.name,text});}
+    for(const file of files){if(!maintenanceData.validUpload(file.name,file.size))throw Error('Разрешены TXT, CSV, PDF, PNG и JPEG до 512 КиБ: '+file.name);prepared.push(file);}
     if(!active()||!ready||!uploadAllowed||copying||state.agent!==id||(state.path||'')!==path)return;
     if(!confirm('Отправить '+prepared.length+' файл(ов) в '+destination+'? Существующие файлы не будут заменены.'))return;
     copying=true;controls();let done=0;
-    try{for(const file of prepared){if(!active())break;status.textContent='Ожидается подтверждение на станции: '+file.name;const result=await api('/agents/'+encodeURIComponent(id)+'/share/upload','POST',{path,...file});if(!result.stored)throw Error('Станция не подтвердила запись');done++;status.textContent='Отправлено: '+done+' / '+prepared.length;}if(active())notify('Станция подтвердила запись: '+done+' файл(ов)');}
+    try{for(const file of prepared){if(!active())break;status.textContent='Ожидается подтверждение на станции: '+file.name;const bytes=new Uint8Array(await file.arrayBuffer());if(bytes.length!==file.size||!maintenanceData.validUpload(file.name,bytes.length))throw Error('Файл изменился или превышает лимит');const chunks=[];for(let i=0;i<bytes.length;i+=8192)chunks.push(String.fromCharCode(...bytes.subarray(i,i+8192)));if(!active())break;const result=await api('/agents/'+encodeURIComponent(id)+'/share/upload','POST',{path,name:file.name,content:btoa(chunks.join(''))});if(!result.stored)throw Error('Станция не подтвердила запись');done++;status.textContent='Отправлено: '+done+' / '+prepared.length;}if(active())notify('Станция подтвердила запись: '+done+' файл(ов)');}
     catch(e){if(active())notify('Подтверждено: '+done+'. '+e.message)}finally{copying=false;if(active()){controls();await refresh()}}
   }
   area.addEventListener('dragover',e=>{e.preventDefault();const allowed=ready&&uploadAllowed&&!copying;if(e.dataTransfer)e.dataTransfer.dropEffect=allowed?'copy':'none';area.classList.toggle('drag-over',allowed)});
