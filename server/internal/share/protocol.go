@@ -15,7 +15,7 @@ const (
 	MaxEntries     = 200
 	MaxTextBytes   = 32 << 10
 	MaxPending     = 64
-	RequestTimeout = 12 * time.Second
+	RequestTimeout = 45 * time.Second
 )
 
 var (
@@ -26,12 +26,13 @@ var (
 )
 
 type Request struct {
-	ID      string    `json:"id,omitempty"`
-	Op      string    `json:"op"`
-	Path    string    `json:"path"`
-	Name    string    `json:"name,omitempty"`
-	Text    string    `json:"text,omitempty"`
-	Expires time.Time `json:"expires"`
+	ID        string    `json:"id,omitempty"`
+	Requester string    `json:"requester,omitempty"`
+	Op        string    `json:"op"`
+	Path      string    `json:"path"`
+	Name      string    `json:"name,omitempty"`
+	Text      string    `json:"text,omitempty"`
+	Expires   time.Time `json:"expires"`
 }
 type Entry struct {
 	Name      string    `json:"name"`
@@ -122,7 +123,7 @@ func (r Result) validFor(q Request) bool {
 		return false
 	}
 	if r.Error != "" {
-		return len(r.Entries) == 0 && !r.Stored && !r.Truncated && !r.UploadAllowed && (r.Error == "unavailable" || r.Error == "disabled" || r.Error == "exists" || r.Error == "expired" || r.Error == "invalid")
+		return len(r.Entries) == 0 && !r.Stored && !r.Truncated && !r.UploadAllowed && (r.Error == "unavailable" || r.Error == "disabled" || r.Error == "exists" || r.Error == "expired" || r.Error == "invalid" || r.Error == "denied" || r.Error == "consent_timeout")
 	}
 	if q.Op == "upload" {
 		return r.Stored && len(r.Entries) == 0 && !r.Truncated && !r.UploadAllowed

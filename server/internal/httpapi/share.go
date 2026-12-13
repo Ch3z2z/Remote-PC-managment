@@ -18,7 +18,7 @@ func (a API) shareRoutes(m *http.ServeMux) {
 			if !decode(w, r, &input) {
 				return
 			}
-			q := share.Request{Op: op, Path: input.Path, Name: input.Name, Text: input.Text}
+			q := share.Request{Requester: c.Subject, Op: op, Path: input.Path, Name: input.Name, Text: input.Text}
 			if q.Validate() != nil {
 				write(w, 400, map[string]string{"error": "Недопустимый путь или файл; поддерживаются только текстовые .txt до 32 КиБ"})
 				return
@@ -49,7 +49,7 @@ func (a API) shareRoutes(m *http.ServeMux) {
 				return
 			}
 			if errors.Is(e, share.ErrExpired) {
-				write(w, 504, map[string]string{"error": "Нет ответа станции. Проверьте локальное разрешение StationShare; перед повторной загрузкой обновите список файлов."})
+				write(w, 504, map[string]string{"error": "Станция не ответила за 45 секунд. Проверьте подключение и окно запроса на рабочей станции. Перед повторной загрузкой обновите список файлов."})
 				return
 			}
 			if e != nil {
@@ -57,7 +57,7 @@ func (a API) shareRoutes(m *http.ServeMux) {
 				return
 			}
 			if v.Error != "" {
-				msg := map[string]string{"disabled": "Локальная загрузка отключена", "unavailable": "Каталог недоступен", "exists": "Файл уже существует", "expired": "Время запроса истекло", "invalid": "Недопустимый запрос"}[v.Error]
+				msg := map[string]string{"disabled": "Доступ к StationShare или загрузка отключены на станции", "unavailable": "Каталог недоступен", "exists": "Файл уже существует", "expired": "Время запроса истекло", "invalid": "Недопустимый запрос", "denied": "Пользователь станции не разрешил доступ. Повторите запрос позже.", "consent_timeout": "Время подтверждения на станции истекло. Повторите запрос."}[v.Error]
 				write(w, 409, map[string]string{"error": msg})
 				return
 			}
