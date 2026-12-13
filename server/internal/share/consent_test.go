@@ -20,7 +20,7 @@ func TestConsentDenialDoesNotCreateRoot(t *testing.T) {
 	if _, e := os.Stat(root); !os.IsNotExist(e) {
 		t.Fatal("root created without permission")
 	}
-	if r := c.Execute(context.Background(), q); r.Error != "denied" || n != 1 {
+	if r := c.Execute(context.Background(), q); r.Error != "cooldown" || n != 1 {
 		t.Fatal("cooldown not respected")
 	}
 }

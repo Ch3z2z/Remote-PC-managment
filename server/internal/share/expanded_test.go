@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -68,75 +69,51 @@ func TestExpandedUploadBytes(t *testing.T) {
 	}
 }
 
-func TestScopedConsent(t *testing.T) {
+func TestRequestedFolderConsent(t *testing.T) {
 	home := t.TempDir()
 	root := filepath.Join(home, "StationShare")
-	docs := filepath.Join(home, "Documents", "Project")
-	if e := os.MkdirAll(docs, 0700); e != nil {
+	docs := filepath.Join(home, "Documents")
+	if e := os.Mkdir(docs, 0700); e != nil {
 		t.Fatal(e)
 	}
-	if e := os.Mkdir(filepath.Join(home, "AppData"), 0700); e != nil {
-		t.Fatal(e)
-	}
-	if e := os.Mkdir(filepath.Join(docs, ".hidden"), 0700); e != nil {
-		t.Fatal(e)
-	}
-	chosen := docs
 	prompts := 0
-	picks := 0
-	c := NewScopedConsent(root, "https://example.test", func(context.Context, string) bool { prompts++; return true }, func(context.Context, string) string { picks++; return chosen })
-	q := Request{ID: "id", Requester: "admin-a", Op: "list", Expires: time.Now().Add(time.Minute)}
-	if r := c.Execute(context.Background(), q); r.Error != "" || r.RootName != "Project" || r.UploadAllowed {
+	c := NewConsent(root, "https://example.test", func(_ context.Context, msg string) bool {
+		prompts++
+		if prompts == 1 && !strings.Contains(msg, docs) {
+			t.Fatal("wrong scope in prompt")
+		}
+		return true
+	})
+	q := Request{ID: "id", Requester: "a", Op: "list", Folder: "Documents", Expires: time.Now().Add(time.Minute)}
+	if r := c.Execute(context.Background(), q); r.Error != "" || r.RootName != "Documents" || r.UploadAllowed {
 		t.Fatalf("%+v", r)
 	}
-	if r := c.Execute(context.Background(), q); r.Error != "" || prompts != 1 || picks != 1 {
+	if r := c.Execute(context.Background(), q); r.Error != "" || prompts != 1 {
 		t.Fatalf("grant not reused: %+v", r)
 	}
-	q.Op = "upload"
-	q.Name = "x.txt"
-	q.Content = []byte("hello")
-	if r := c.Execute(context.Background(), q); r.Error != "disabled" || r.Stored || prompts != 1 {
-		t.Fatalf("unexpected write: %+v", r)
+	q.Folder = "Downloads"
+	if r := c.Execute(context.Background(), q); r.Error != "folder_unavailable" || prompts != 1 {
+		t.Fatalf("missing folder: %+v", r)
 	}
-	q.Op = "list"
-	q.Name = ""
-	q.Content = nil
-	q.Requester = "admin-b"
+	q.Folder = "StationShare"
 	q.Path = "sub"
-	if r := c.Execute(context.Background(), q); r.Error != "scope_expired" || picks != 1 {
-		t.Fatalf("stale path accepted: %+v", r)
+	if r := c.Execute(context.Background(), q); r.Error != "scope_expired" {
+		t.Fatalf("stale path: %+v", r)
 	}
 	q.Path = ""
-	chosen = root
-	if r := c.Execute(context.Background(), q); r.Error != "" || !r.UploadAllowed || r.RootName != "StationShare" || picks != 2 {
-		t.Fatalf("%+v", r)
+	if r := c.Execute(context.Background(), q); r.Error != "" || !r.UploadAllowed || prompts != 2 {
+		t.Fatalf("new scope: %+v", r)
 	}
+	q.Folder = "Documents"
 	q.Op = "upload"
-	q.Name = "x.csv"
-	q.Content = []byte("a,b\n")
-	if r := c.Execute(context.Background(), q); r.Error != "" || !r.Stored || prompts != 3 {
-		t.Fatalf("%+v", r)
+	q.Name = "x.txt"
+	q.Text = "example"
+	if q.Validate() == nil {
+		t.Fatal("write outside exchange permitted")
 	}
-	c.readUntil = time.Now().Add(-time.Second)
-	q.Name = "y.txt"
-	if r := c.Execute(context.Background(), q); r.Error != "scope_expired" || r.Stored {
-		t.Fatalf("expired write: %+v", r)
-	}
-	for _, bad := range []string{home, filepath.Dir(home), filepath.Join(home, "AppData"), filepath.Join(docs, ".hidden"), t.TempDir(), "relative"} {
-		if _, ok := selectedFolder(root, bad); ok {
-			t.Errorf("bad scope accepted: %s", bad)
+	for _, bad := range []string{"User", "AppData", "..", "C:/", "/", "Documents/Project"} {
+		if ValidFolder(bad) {
+			t.Errorf("invalid folder accepted: %s", bad)
 		}
-	}
-}
-
-func TestScopedConsentLateFolderChoice(t *testing.T) {
-	home := t.TempDir()
-	root := filepath.Join(home, "StationShare")
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	c := NewScopedConsent(root, "https://example.test", func(context.Context, string) bool { return true }, func(context.Context, string) string { cancel(); return root })
-	q := Request{ID: "id", Requester: "a", Op: "list", Expires: time.Now().Add(time.Minute)}
-	if r := c.Execute(ctx, q); r.Error != "consent_timeout" || c.reader != "" || c.selected != "" {
-		t.Fatalf("late selection: %+v", r)
 	}
 }

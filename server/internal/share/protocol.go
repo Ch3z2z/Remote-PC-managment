@@ -33,6 +33,7 @@ type Request struct {
 	ID        string    `json:"id,omitempty"`
 	Requester string    `json:"requester,omitempty"`
 	Op        string    `json:"op"`
+	Folder    string    `json:"folder,omitempty"`
 	Path      string    `json:"path"`
 	Name      string    `json:"name,omitempty"`
 	Text      string    `json:"text,omitempty"`
@@ -134,8 +135,18 @@ func (r Request) UploadContent() ([]byte, bool) {
 		return nil, false
 	}
 }
+
+// Folder is a fixed alias, never a path supplied by the administrator.
+func ValidFolder(folder string) bool {
+	switch folder {
+	case "", "StationShare", "Documents", "Desktop", "Downloads", "Pictures", "Music", "Videos":
+		return true
+	}
+	return false
+}
+
 func (r Request) Validate() error {
-	if !ValidPath(r.Path) {
+	if !ValidFolder(r.Folder) || !ValidPath(r.Path) {
 		return ErrInvalid
 	}
 	switch r.Op {
@@ -144,6 +155,9 @@ func (r Request) Validate() error {
 			return ErrInvalid
 		}
 	case "upload":
+		if r.Folder != "" && r.Folder != "StationShare" {
+			return ErrInvalid
+		}
 		if _, ok := r.UploadContent(); !ok {
 			return ErrInvalid
 		}
@@ -157,7 +171,7 @@ func (r Result) validFor(q Request) bool {
 		return false
 	}
 	if r.Error != "" {
-		return r.RootName == "" && len(r.Entries) == 0 && !r.Stored && !r.Truncated && !r.UploadAllowed && (r.Error == "unavailable" || r.Error == "disabled" || r.Error == "exists" || r.Error == "expired" || r.Error == "invalid" || r.Error == "denied" || r.Error == "consent_timeout" || r.Error == "scope_expired")
+		return r.RootName == "" && len(r.Entries) == 0 && !r.Stored && !r.Truncated && !r.UploadAllowed && (r.Error == "unavailable" || r.Error == "disabled" || r.Error == "exists" || r.Error == "expired" || r.Error == "invalid" || r.Error == "denied" || r.Error == "consent_timeout" || r.Error == "scope_expired" || r.Error == "folder_unavailable" || r.Error == "cooldown" || r.Error == "dialog_unavailable")
 	}
 	if q.Op == "upload" {
 		return r.RootName == "" && r.Stored && len(r.Entries) == 0 && !r.Truncated && !r.UploadAllowed

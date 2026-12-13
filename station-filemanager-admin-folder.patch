@@ -1,0 +1,613 @@
+diff --git a/server/cmd/agent/share_consent_other.go b/server/cmd/agent/share_consent_other.go
+index 29f4549..e6b6282 100644
+--- a/server/cmd/agent/share_consent_other.go
++++ b/server/cmd/agent/share_consent_other.go
+@@ -15,6 +15,9 @@ func shareExecutor(root, _ string) func(context.Context, share.Request) share.Re
+ 		if ctx.Err() != nil {
+ 			return share.Result{ID: q.ID, Error: "expired"}
+ 		}
++		if q.Folder != "" && q.Folder != "StationShare" {
++			return share.Result{ID: q.ID, Error: "folder_unavailable"}
++		}
+ 		if root == "" || os.Getenv("RMM_SHARE_FILES") != "1" {
+ 			return share.Result{ID: q.ID, Error: "disabled"}
+ 		}
+diff --git a/server/cmd/agent/share_consent_windows.go b/server/cmd/agent/share_consent_windows.go
+index a71bb8b..f2b7162 100644
+--- a/server/cmd/agent/share_consent_windows.go
++++ b/server/cmd/agent/share_consent_windows.go
+@@ -42,58 +42,6 @@ func nativeShareDialog[T any](ctx context.Context, busy chan struct{}, fn func()
+ 	}
+ }
+ 
+-// Only the interactive station user can choose the folder. The returned path
+-// is independently validated by share.NewScopedConsent.
+-func chooseShareFolder(home string) string {
+-	ole32 := syscall.NewLazyDLL("ole32.dll")
+-	shell32 := syscall.NewLazyDLL("shell32.dll")
+-	coInit := ole32.NewProc("CoInitializeEx")
+-	coUninit := ole32.NewProc("CoUninitialize")
+-	coFree := ole32.NewProc("CoTaskMemFree")
+-	hr, _, _ := coInit.Call(0, 2) // apartment-threaded
+-	if int32(hr) < 0 {
+-		return ""
+-	}
+-	defer coUninit.Call()
+-	homeUTF, e := syscall.UTF16PtrFromString(home)
+-	if e != nil {
+-		return ""
+-	}
+-	root, _, _ := shell32.NewProc("ILCreateFromPathW").Call(uintptr(unsafe.Pointer(homeUTF)))
+-	runtime.KeepAlive(homeUTF)
+-	if root == 0 {
+-		return ""
+-	}
+-	defer coFree.Call(root)
+-	title, e := syscall.UTF16PtrFromString("Выберите личную папку для просмотра. Запись доступна только в StationShare.")
+-	if e != nil {
+-		return ""
+-	}
+-	display := make([]uint16, 260)
+-	path := make([]uint16, 260)
+-	type browseInfo struct {
+-		Owner, Root     uintptr
+-		Display, Title  *uint16
+-		Flags           uint32
+-		Callback, Param uintptr
+-		Image           int32
+-	}
+-	info := browseInfo{Root: root, Display: &display[0], Title: title, Flags: 0x1 | 0x40 | 0x200} // filesystem, new UI, no new folder button
+-	selected, _, _ := shell32.NewProc("SHBrowseForFolderW").Call(uintptr(unsafe.Pointer(&info)))
+-	runtime.KeepAlive(info)
+-	runtime.KeepAlive(display)
+-	runtime.KeepAlive(title)
+-	if selected == 0 {
+-		return ""
+-	}
+-	defer coFree.Call(selected)
+-	ok, _, _ := shell32.NewProc("SHGetPathFromIDListW").Call(selected, uintptr(unsafe.Pointer(&path[0])))
+-	if ok == 0 {
+-		return ""
+-	}
+-	return syscall.UTF16ToString(path)
+-}
+-
+ func shareExecutor(root, server string) func(context.Context, share.Request) share.Result {
+ 	busy := make(chan struct{}, 1)
+ 	ask := func(ctx context.Context, text string) bool {
+@@ -112,14 +60,6 @@ func shareExecutor(root, server string) func(context.Context, share.Request) sha
+ 			return result == 6
+ 		})
+ 	}
+-	choose := func(ctx context.Context, home string) string {
+-		return nativeShareDialog(ctx, busy, func() string {
+-			if ctx.Err() != nil {
+-				return ""
+-			}
+-			return chooseShareFolder(home)
+-		})
+-	}
+-	consent := share.NewScopedConsent(root, server, ask, choose)
++	consent := share.NewConsent(root, server, ask)
+ 	return consent.Execute
+ }
+diff --git a/server/docs/LOCAL-MAINTENANCE.md b/server/docs/LOCAL-MAINTENANCE.md
+index be88cd4..9bf22db 100644
+--- a/server/docs/LOCAL-MAINTENANCE.md
++++ b/server/docs/LOCAL-MAINTENANCE.md
+@@ -16,15 +16,15 @@ go build -o station-local.exe ./cmd/station-local
+ 
+ ## Файлы
+ 
+-Одна панель получает метаданные непосредственно от выбранного агента. Импорт JSON в веб-интерфейсе удалён. Корень панели — выбранная пользователем станции личная папка. Полный диск, системные каталоги и корень профиля не предоставляются. Содержимое файлов не скачивается.
++Одна панель получает метаданные от выбранного агента. Администратор выбирает одну из разрешённых личных папок. Полный диск, системные каталоги и корень профиля не предоставляются. Содержимое файлов не скачивается.
+ 
+-На Windows никаких переменных окружения для доступа не требуется: после выбора агента локальный пользователь получает запрос и затем системный диалог выбора личной папки (в пределах Documents, Desktop, Downloads, Pictures, Music, Videos или StationShare). Агент создаёт StationShare при согласии, если её ещё нет. Выбранная папка доступна для просмотра метаданных пять минут для конкретного администратора; запись возможна только при выборе StationShare или её подкаталога. Каждая запись требует отдельного подтверждения с указанием пути и размера. После истечения разрешения вернитесь к корню панели для нового выбора. Перенаправленные папки с reparse points не поддерживаются. По умолчанию ответ «Нет»; без согласия доступ закрыт. На запрос и диалог выбора папки вместе отводится до 30 секунд (в пределах срока запроса); просроченный ответ не даёт разрешения. Если окно осталось открытым после истечения срока, закройте его. После отказа или истечения срока действует пауза 30 секунд перед следующим запросом. Для отключения разрешения завершите агент через трей.
++На Windows администратор выбирает станцию и папку из фиксированного списка (StationShare, Documents, Desktop, Downloads, Pictures, Music, Videos). Пользователь станции получает одно окно с полным путём и кнопками «Да»/«Нет». Выбор папки в Windows не требуется. Разрешение на просмотр действует пять минут для конкретного администратора и папки. При смене папки требуется новое согласие. Запись только в StationShare, с отдельным подтверждением. Недоступные и перенаправленные папки отклоняются отдельно от отказа пользователя. Срок ответа — 30 секунд; поздний ответ не даёт разрешения. После отказа или истечения срока действует пауза 30 секунд. Для прекращения доступа завершите агент.
+ 
+ На Linux нативное окно не добавлено; сохранено явное локальное разрешение: `mkdir -m 700 -p "$HOME/StationShare"`, затем `RMM_SHARE_FILES=1 ./station-agent`. Для приёма разрешённых файлов дополнительно задайте `RMM_SHARE_UPLOAD=1`.
+ 
+ Не помещайте в StationShare секреты, личные данные, каталоги приложений или файлы, автоматически обрабатываемые сторонними программами. Папка и её родительские каталоги должны контролироваться доверенным локальным пользователем; не предоставляйте посторонним возможность изменять дерево параллельно с агентом. Проверка ссылок/reparse points не является полной защитой от состязательной подмены путей другими локальными процессами. Полный доступ к файловой системе не предоставляется.
+ 
+-В панели «Файлы» выберите агента; при входе в папку и нажатии общей кнопки «Обновить» происходит новый запрос. Кликабельный путь позволяет вернуться в любой родительский каталог. При отдельном разрешении загрузки можно перетащить до пяти файлов TXT/CSV в UTF-8, PDF, PNG или JPEG размером до 512 КиБ каждый прямо в список файлов открытой разрешённой папки (или выбрать файлы кнопкой «Загрузить»). Не перезаписываются существующие файлы. Исполняемые файлы, архивы, скрипты, файлы свыше 512 КиБ, скачивание содержимого, удаление и запуск не поддерживаются. Тип данных проверяется на сервере и агенте; проверка сигнатуры формата не заменяет антивирус. Файлы автоматически не открываются. Обозреватель показывает до 200 записей в папке, без рекурсии; символические ссылки, специальные файлы и скрытые имена пропускаются. Если подтверждение записи потеряно, обновите каталог, прежде чем повторять загрузку; при ошибке записи возможен неполный новый файл. Отдельная локальная утилита `snapshot` остаётся доступной для офлайн-аудита, но панель её результат больше не импортирует.
++В панели «Файлы» выберите агента и папку; при входе в папку и нажатии общей кнопки «Обновить» происходит новый запрос. Кликабельный путь позволяет вернуться в любой родительский каталог. При отдельном разрешении загрузки можно перетащить до пяти файлов TXT/CSV в UTF-8, PDF, PNG или JPEG размером до 512 КиБ каждый прямо в список файлов открытой разрешённой папки (или выбрать файлы кнопкой «Загрузить»). Не перезаписываются существующие файлы. Исполняемые файлы, архивы, скрипты, файлы свыше 512 КиБ, скачивание содержимого, удаление и запуск не поддерживаются. Тип данных проверяется на сервере и агенте; проверка сигнатуры формата не заменяет антивирус. Файлы автоматически не открываются. Обозреватель показывает до 200 записей в папке, без рекурсии; символические ссылки, специальные файлы и скрытые имена пропускаются. Если подтверждение записи потеряно, обновите каталог, прежде чем повторять загрузку; при ошибке записи возможен неполный новый файл. Отдельная локальная утилита `snapshot` остаётся доступной для офлайн-аудита, но панель её результат больше не импортирует.
+ 
+ Протокол: REST HTTPS от браузера (только admin, существующие CSRF, JWT и аудит), далее `share_claim` и `share_result` по существующему аутентифицированному WSS. Агент опрашивает временный запрос раз в 3 секунды в отдельной горутине (включая ожидание локального согласия). Это polling поверх WSS, не server push. Запрос живёт до 45 секунд, выдаётся только выбранному агенту, одновременно не более одного запроса на станцию (64 на сервер). После обрыва запрос не переотправляется автоматически. В PostgreSQL остаётся аудит запроса/подтверждения, содержимое файлов не записывается в БД/Redis. Для передачи двоичных файлов используется поле `content` (Base64 в JSON), HTTP-лимит загрузки и лимит принимаемого агентом WSS-сообщения составляют 1 МиБ; размер исходного файла ограничен 512 КиБ. При одновременных запросах буферизация ограничена числом ожидающих запросов. Для нескольких backend-реплик понадобился бы общий брокер; текущий вариант предназначен для одного экземпляра сервера.
+ 
+diff --git a/server/internal/httpapi/share.go b/server/internal/httpapi/share.go
+index cd139e0..b138516 100644
+--- a/server/internal/httpapi/share.go
++++ b/server/internal/httpapi/share.go
+@@ -13,6 +13,7 @@ func (a API) shareRoutes(m *http.ServeMux) {
+ 	for _, op := range []string{"list", "upload"} {
+ 		m.HandleFunc("POST /api/v1/agents/{id}/share/"+op, a.user("admin", func(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
+ 			var input struct {
++				Folder  string `json:"folder"`
+ 				Path    string `json:"path"`
+ 				Name    string `json:"name"`
+ 				Text    string `json:"text"`
+@@ -28,7 +29,7 @@ func (a API) shareRoutes(m *http.ServeMux) {
+ 			} else if !decode(w, r, &input) {
+ 				return
+ 			}
+-			q := share.Request{Requester: c.Subject, Op: op, Path: input.Path, Name: input.Name, Text: input.Text, Content: input.Content}
++			q := share.Request{Requester: c.Subject, Op: op, Folder: input.Folder, Path: input.Path, Name: input.Name, Text: input.Text, Content: input.Content}
+ 			if q.Validate() != nil {
+ 				write(w, 400, map[string]string{"error": "Недопустимый путь или файл; поддерживаются TXT, CSV, PDF, PNG и JPEG до 512 КиБ"})
+ 				return
+@@ -45,7 +46,7 @@ func (a API) shareRoutes(m *http.ServeMux) {
+ 				return
+ 			}
+ 			// Record the authorized request before exposing it to the agent. Do not log contents.
+-			target := id + "/" + q.Path
++			target := id + "/" + q.Folder + "/" + q.Path
+ 			if op == "upload" {
+ 				target += "/" + q.Name
+ 			}
+@@ -67,7 +68,7 @@ func (a API) shareRoutes(m *http.ServeMux) {
+ 				return
+ 			}
+ 			if v.Error != "" {
+-				msg := map[string]string{"disabled": "Просмотр или загрузка не разрешены на станции (запись только в StationShare)", "unavailable": "Каталог недоступен", "exists": "Файл уже существует", "expired": "Время запроса истекло", "invalid": "Недопустимый запрос", "denied": "Пользователь станции не разрешил доступ. Повторите запрос позже.", "consent_timeout": "Время подтверждения на станции истекло. Повторите запрос.", "scope_expired": "Разрешение на каталог истекло. Вернитесь к корню и подтвердите новый доступ."}[v.Error]
++				msg := map[string]string{"disabled": "Просмотр или загрузка не разрешены на станции (запись только в StationShare)", "unavailable": "Каталог недоступен", "exists": "Файл уже существует", "expired": "Время запроса истекло", "invalid": "Недопустимый запрос", "denied": "Пользователь станции не разрешил доступ. Повторите запрос позже.", "consent_timeout": "Время подтверждения на станции истекло. Повторите запрос.", "scope_expired": "Разрешение на каталог истекло. Вернитесь к корню и подтвердите новый доступ.", "folder_unavailable": "Выбранная папка отсутствует или недоступна на станции (перенаправленные папки не поддерживаются). Выберите другую папку.", "cooldown": "После отказа или истечения срока подождите 30 секунд и повторите запрос.", "dialog_unavailable": "На станции уже открыто окно подтверждения. Закройте его и повторите запрос."}[v.Error]
+ 				write(w, 409, map[string]string{"error": msg})
+ 				return
+ 			}
+diff --git a/server/internal/share/consent.go b/server/internal/share/consent.go
+index fb3a20c..d618ecd 100644
+--- a/server/internal/share/consent.go
++++ b/server/internal/share/consent.go
+@@ -5,7 +5,6 @@ import (
+ 	"fmt"
+ 	"os"
+ 	"path/filepath"
+-	"strings"
+ 	"time"
+ )
+ 
+@@ -13,13 +12,11 @@ const consentDuration = 5 * time.Minute
+ const consentWait = 30 * time.Second
+ const consentCooldown = 30 * time.Second
+ 
+-// Consent is used by one agent worker. A read grant is temporary and bound to
+-// the server-authenticated requester. Writes always require a separate prompt.
+-// A prompt must respect cancellation; an expired response must never grant access.
++// A grant belongs to one requester and one explicitly approved folder.
++// A different folder always requires new consent. Writes require a separate prompt.
+ type Consent struct {
+ 	root, server          string
+ 	ask                   func(context.Context, string) bool
+-	choose                func(context.Context, string) string
+ 	reader, selected      string
+ 	readUntil, nextPrompt time.Time
+ }
+@@ -28,47 +25,6 @@ func NewConsent(root, server string, ask func(context.Context, string) bool) *Co
+ 	return &Consent{root: root, server: server, ask: ask}
+ }
+ 
+-// NewScopedConsent lets the station's interactive user choose a specific
+-// document folder for metadata browsing. The server cannot select the root.
+-// Uploads remain confined to the dedicated exchange area.
+-func NewScopedConsent(root, server string, ask func(context.Context, string) bool, choose func(context.Context, string) string) *Consent {
+-	return &Consent{root: root, server: server, ask: ask, choose: choose}
+-}
+-
+-func relativeWithin(root, child string) (string, bool) {
+-	rel, err := filepath.Rel(root, child)
+-	return rel, err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+-}
+-
+-// The picker may return any path; independently restrict it to ordinary
+-// personal-document directories. No user-profile root, volume root, AppData,
+-// system directory, network share, or hidden component can be granted.
+-func selectedFolder(defaultRoot, chosen string) (string, bool) {
+-	if chosen == "" || !filepath.IsAbs(chosen) {
+-		return "", false
+-	}
+-	chosen = filepath.Clean(chosen)
+-	rel, ok := relativeWithin(filepath.Dir(defaultRoot), chosen)
+-	if !ok || rel == "." {
+-		return "", false
+-	}
+-	parts := strings.Split(rel, string(filepath.Separator))
+-	for _, part := range parts {
+-		if !ValidName(part) {
+-			return "", false
+-		}
+-	}
+-	switch strings.ToLower(parts[0]) {
+-	case "stationshare", "documents", "desktop", "downloads", "pictures", "music", "videos":
+-	default:
+-		return "", false
+-	}
+-	if _, err := OpenLocal(chosen, false); err != nil {
+-		return "", false
+-	}
+-	return chosen, true
+-}
+-
+ func ensureShare(root string) error {
+ 	for p := filepath.Dir(root); ; p = filepath.Dir(p) {
+ 		if !directory(p) {
+@@ -98,30 +54,27 @@ func (c *Consent) Execute(ctx context.Context, q Request) Result {
+ 		r.Error = "disabled"
+ 		return r
+ 	}
+-	grant := q.Requester != "" && q.Requester == c.reader && time.Now().Before(c.readUntil)
+-	scoped := c.choose != nil
++	folder := q.Folder
++	if folder == "" {
++		folder = "StationShare"
++	}
+ 	root := c.root
+-	if scoped {
+-		if grant {
+-			root = c.selected
+-		}
+-		if q.Op == "upload" {
+-			if !grant {
+-				r.Error = "scope_expired"
+-				return r
+-			}
+-			if _, ok := relativeWithin(c.root, root); !ok {
+-				r.Error = "disabled"
+-				return r
+-			}
+-		} else if !grant && q.Path != "" {
+-			r.Error = "scope_expired"
++	if folder != "StationShare" {
++		root = filepath.Join(filepath.Dir(c.root), folder)
++		// The alias is constrained by Validate. No path, profile root, or volume root.
++		if _, e := OpenLocal(root, false); e != nil {
++			r.Error = "folder_unavailable"
+ 			return r
+ 		}
+ 	}
++	grant := q.Requester != "" && q.Requester == c.reader && root == c.selected && time.Now().Before(c.readUntil)
++	if q.Op == "upload" && !grant || q.Op == "list" && !grant && q.Path != "" {
++		r.Error = "scope_expired"
++		return r
++	}
+ 	if q.Op != "list" || !grant {
+ 		if time.Now().Before(c.nextPrompt) {
+-			r.Error = "denied"
++			r.Error = "cooldown"
+ 			return r
+ 		}
+ 		deadline := q.Expires.Add(-3 * time.Second)
+@@ -136,26 +89,14 @@ func (c *Consent) Execute(ctx context.Context, q Request) Result {
+ 		}
+ 		var message string
+ 		if q.Op == "list" {
+-			if scoped {
+-				c.reader, c.selected = "", ""
+-				c.readUntil = time.Time{}
+-				message = fmt.Sprintf("Администратор Station (%s) запрашивает просмотр имён и свойств файлов на 5 минут.\n\nВы сами выбираете папку в следующем окне: Документы, Рабочий стол, Загрузки, Изображения, Музыка, Видео или StationShare. Содержимое файлов не передаётся. Запись разрешается только в StationShare, отдельно для каждого файла. Если StationShare отсутствует, она будет создана.\n\nРазрешить выбор папки? На оба окна отведено 30 секунд.", c.server)
+-			} else {
+-				message = fmt.Sprintf("Администратор Station (%s) запрашивает просмотр папки:\n%s\n\nРазрешить просмотр имён и свойств файлов на 5 минут? Содержимое файлов не передаётся.\n\nОтветьте в течение 30 секунд. Просроченный ответ не действует.", c.server, root)
+-			}
++			c.reader, c.selected = "", ""
++			c.readUntil = time.Time{}
++			message = fmt.Sprintf("Администратор Station (%s) запрашивает просмотр папки:\n%s\n\nРазрешить просмотр имён и свойств файлов на 5 минут? Содержимое файлов не передаётся. Запись возможна только в StationShare, с отдельным подтверждением.\n\nОтветьте в течение 30 секунд.", c.server, root)
+ 		} else {
+ 			content, _ := q.UploadContent()
+-			message = fmt.Sprintf("Администратор Station (%s) хочет сохранить файл:\n%s\nРазмер: %d байт.\n\nРазрешить запись этого файла без перезаписи?\n\nОтветьте в течение 30 секунд. Просроченный ответ не действует.", c.server, filepath.Join(root, filepath.FromSlash(q.Path), q.Name), len(content))
++			message = fmt.Sprintf("Администратор Station (%s) хочет сохранить файл:\n%s\nРазмер: %d байт.\n\nРазрешить запись этого файла без перезаписи?\n\nОтветьте в течение 30 секунд.", c.server, filepath.Join(root, filepath.FromSlash(q.Path), q.Name), len(content))
+ 		}
+ 		allowed := c.ask(promptCtx, message)
+-		if allowed && promptCtx.Err() == nil && scoped && q.Op == "list" {
+-			if err := ensureShare(c.root); err != nil {
+-				cancel()
+-				r.Error = "unavailable"
+-				return r
+-			}
+-			root, allowed = selectedFolder(c.root, c.choose(promptCtx, filepath.Dir(c.root)))
+-		}
+ 		expired := promptCtx.Err() != nil || !time.Now().Before(deadline)
+ 		cancel()
+ 		if !allowed || expired {
+@@ -171,36 +112,33 @@ func (c *Consent) Execute(ctx context.Context, q Request) Result {
+ 			r.Error = "expired"
+ 			return r
+ 		}
++		if folder == "StationShare" {
++			if err := ensureShare(root); err != nil {
++				r.Error = "unavailable"
++				return r
++			}
++		}
+ 		if q.Op == "list" && q.Requester != "" {
+ 			c.reader, c.selected = q.Requester, root
+ 			c.readUntil = time.Now().Add(consentDuration)
+ 		}
+ 	}
+-	if !scoped {
+-		if err := ensureShare(root); err != nil {
+-			r.Error = "unavailable"
+-			return r
+-		}
+-	}
+-	// Even a user-selected document folder is read-only except the dedicated
+-	// exchange directory. Never use a root supplied by a network message.
+-	_, upload := relativeWithin(c.root, root)
+-	local, e := OpenLocal(root, upload)
++	local, e := OpenLocal(root, folder == "StationShare")
+ 	if e != nil {
+-		r.Error = "unavailable"
++		r.Error = "folder_unavailable"
+ 		return r
+ 	}
+ 	if ctx.Err() != nil || !time.Now().Before(q.Expires) {
+ 		r.Error = "expired"
+ 		return r
+ 	}
+-	if scoped && q.Op == "upload" && (!time.Now().Before(c.readUntil) || c.reader != q.Requester) {
++	if q.Op == "upload" && (!time.Now().Before(c.readUntil) || c.reader != q.Requester || c.selected != root) {
+ 		r.Error = "scope_expired"
+ 		return r
+ 	}
+ 	r = local.Execute(q)
+ 	if q.Op == "list" && r.Error == "" {
+-		r.RootName = filepath.Base(root)
++		r.RootName = folder
+ 	}
+ 	return r
+ }
+diff --git a/server/internal/share/consent_test.go b/server/internal/share/consent_test.go
+index f6254b2..25f604f 100644
+--- a/server/internal/share/consent_test.go
++++ b/server/internal/share/consent_test.go
+@@ -20,7 +20,7 @@ func TestConsentDenialDoesNotCreateRoot(t *testing.T) {
+ 	if _, e := os.Stat(root); !os.IsNotExist(e) {
+ 		t.Fatal("root created without permission")
+ 	}
+-	if r := c.Execute(context.Background(), q); r.Error != "denied" || n != 1 {
++	if r := c.Execute(context.Background(), q); r.Error != "cooldown" || n != 1 {
+ 		t.Fatal("cooldown not respected")
+ 	}
+ }
+diff --git a/server/internal/share/expanded_test.go b/server/internal/share/expanded_test.go
+index a224bc3..da69bea 100644
+--- a/server/internal/share/expanded_test.go
++++ b/server/internal/share/expanded_test.go
+@@ -6,6 +6,7 @@ import (
+ 	"encoding/json"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ 	"testing"
+ 	"time"
+ )
+@@ -68,75 +69,51 @@ func TestExpandedUploadBytes(t *testing.T) {
+ 	}
+ }
+ 
+-func TestScopedConsent(t *testing.T) {
++func TestRequestedFolderConsent(t *testing.T) {
+ 	home := t.TempDir()
+ 	root := filepath.Join(home, "StationShare")
+-	docs := filepath.Join(home, "Documents", "Project")
+-	if e := os.MkdirAll(docs, 0700); e != nil {
++	docs := filepath.Join(home, "Documents")
++	if e := os.Mkdir(docs, 0700); e != nil {
+ 		t.Fatal(e)
+ 	}
+-	if e := os.Mkdir(filepath.Join(home, "AppData"), 0700); e != nil {
+-		t.Fatal(e)
+-	}
+-	if e := os.Mkdir(filepath.Join(docs, ".hidden"), 0700); e != nil {
+-		t.Fatal(e)
+-	}
+-	chosen := docs
+ 	prompts := 0
+-	picks := 0
+-	c := NewScopedConsent(root, "https://example.test", func(context.Context, string) bool { prompts++; return true }, func(context.Context, string) string { picks++; return chosen })
+-	q := Request{ID: "id", Requester: "admin-a", Op: "list", Expires: time.Now().Add(time.Minute)}
+-	if r := c.Execute(context.Background(), q); r.Error != "" || r.RootName != "Project" || r.UploadAllowed {
++	c := NewConsent(root, "https://example.test", func(_ context.Context, msg string) bool {
++		prompts++
++		if prompts == 1 && !strings.Contains(msg, docs) {
++			t.Fatal("wrong scope in prompt")
++		}
++		return true
++	})
++	q := Request{ID: "id", Requester: "a", Op: "list", Folder: "Documents", Expires: time.Now().Add(time.Minute)}
++	if r := c.Execute(context.Background(), q); r.Error != "" || r.RootName != "Documents" || r.UploadAllowed {
+ 		t.Fatalf("%+v", r)
+ 	}
+-	if r := c.Execute(context.Background(), q); r.Error != "" || prompts != 1 || picks != 1 {
++	if r := c.Execute(context.Background(), q); r.Error != "" || prompts != 1 {
+ 		t.Fatalf("grant not reused: %+v", r)
+ 	}
+-	q.Op = "upload"
+-	q.Name = "x.txt"
+-	q.Content = []byte("hello")
+-	if r := c.Execute(context.Background(), q); r.Error != "disabled" || r.Stored || prompts != 1 {
+-		t.Fatalf("unexpected write: %+v", r)
+-	}
+-	q.Op = "list"
+-	q.Name = ""
+-	q.Content = nil
+-	q.Requester = "admin-b"
++	q.Folder = "Downloads"
++	if r := c.Execute(context.Background(), q); r.Error != "folder_unavailable" || prompts != 1 {
++		t.Fatalf("missing folder: %+v", r)
++	}
++	q.Folder = "StationShare"
+ 	q.Path = "sub"
+-	if r := c.Execute(context.Background(), q); r.Error != "scope_expired" || picks != 1 {
+-		t.Fatalf("stale path accepted: %+v", r)
++	if r := c.Execute(context.Background(), q); r.Error != "scope_expired" {
++		t.Fatalf("stale path: %+v", r)
+ 	}
+ 	q.Path = ""
+-	chosen = root
+-	if r := c.Execute(context.Background(), q); r.Error != "" || !r.UploadAllowed || r.RootName != "StationShare" || picks != 2 {
+-		t.Fatalf("%+v", r)
++	if r := c.Execute(context.Background(), q); r.Error != "" || !r.UploadAllowed || prompts != 2 {
++		t.Fatalf("new scope: %+v", r)
+ 	}
++	q.Folder = "Documents"
+ 	q.Op = "upload"
+-	q.Name = "x.csv"
+-	q.Content = []byte("a,b\n")
+-	if r := c.Execute(context.Background(), q); r.Error != "" || !r.Stored || prompts != 3 {
+-		t.Fatalf("%+v", r)
+-	}
+-	c.readUntil = time.Now().Add(-time.Second)
+-	q.Name = "y.txt"
+-	if r := c.Execute(context.Background(), q); r.Error != "scope_expired" || r.Stored {
+-		t.Fatalf("expired write: %+v", r)
++	q.Name = "x.txt"
++	q.Text = "example"
++	if q.Validate() == nil {
++		t.Fatal("write outside exchange permitted")
+ 	}
+-	for _, bad := range []string{home, filepath.Dir(home), filepath.Join(home, "AppData"), filepath.Join(docs, ".hidden"), t.TempDir(), "relative"} {
+-		if _, ok := selectedFolder(root, bad); ok {
+-			t.Errorf("bad scope accepted: %s", bad)
++	for _, bad := range []string{"User", "AppData", "..", "C:/", "/", "Documents/Project"} {
++		if ValidFolder(bad) {
++			t.Errorf("invalid folder accepted: %s", bad)
+ 		}
+ 	}
+ }
+-
+-func TestScopedConsentLateFolderChoice(t *testing.T) {
+-	home := t.TempDir()
+-	root := filepath.Join(home, "StationShare")
+-	ctx, cancel := context.WithCancel(context.Background())
+-	defer cancel()
+-	c := NewScopedConsent(root, "https://example.test", func(context.Context, string) bool { return true }, func(context.Context, string) string { cancel(); return root })
+-	q := Request{ID: "id", Requester: "a", Op: "list", Expires: time.Now().Add(time.Minute)}
+-	if r := c.Execute(ctx, q); r.Error != "consent_timeout" || c.reader != "" || c.selected != "" {
+-		t.Fatalf("late selection: %+v", r)
+-	}
+-}
+diff --git a/server/internal/share/protocol.go b/server/internal/share/protocol.go
+index caac42e..a75da52 100644
+--- a/server/internal/share/protocol.go
++++ b/server/internal/share/protocol.go
+@@ -33,6 +33,7 @@ type Request struct {
+ 	ID        string    `json:"id,omitempty"`
+ 	Requester string    `json:"requester,omitempty"`
+ 	Op        string    `json:"op"`
++	Folder    string    `json:"folder,omitempty"`
+ 	Path      string    `json:"path"`
+ 	Name      string    `json:"name,omitempty"`
+ 	Text      string    `json:"text,omitempty"`
+@@ -134,8 +135,18 @@ func (r Request) UploadContent() ([]byte, bool) {
+ 		return nil, false
+ 	}
+ }
++
++// Folder is a fixed alias, never a path supplied by the administrator.
++func ValidFolder(folder string) bool {
++	switch folder {
++	case "", "StationShare", "Documents", "Desktop", "Downloads", "Pictures", "Music", "Videos":
++		return true
++	}
++	return false
++}
++
+ func (r Request) Validate() error {
+-	if !ValidPath(r.Path) {
++	if !ValidFolder(r.Folder) || !ValidPath(r.Path) {
+ 		return ErrInvalid
+ 	}
+ 	switch r.Op {
+@@ -144,6 +155,9 @@ func (r Request) Validate() error {
+ 			return ErrInvalid
+ 		}
+ 	case "upload":
++		if r.Folder != "" && r.Folder != "StationShare" {
++			return ErrInvalid
++		}
+ 		if _, ok := r.UploadContent(); !ok {
+ 			return ErrInvalid
+ 		}
+@@ -157,7 +171,7 @@ func (r Result) validFor(q Request) bool {
+ 		return false
+ 	}
+ 	if r.Error != "" {
+-		return r.RootName == "" && len(r.Entries) == 0 && !r.Stored && !r.Truncated && !r.UploadAllowed && (r.Error == "unavailable" || r.Error == "disabled" || r.Error == "exists" || r.Error == "expired" || r.Error == "invalid" || r.Error == "denied" || r.Error == "consent_timeout" || r.Error == "scope_expired")
++		return r.RootName == "" && len(r.Entries) == 0 && !r.Stored && !r.Truncated && !r.UploadAllowed && (r.Error == "unavailable" || r.Error == "disabled" || r.Error == "exists" || r.Error == "expired" || r.Error == "invalid" || r.Error == "denied" || r.Error == "consent_timeout" || r.Error == "scope_expired" || r.Error == "folder_unavailable" || r.Error == "cooldown" || r.Error == "dialog_unavailable")
+ 	}
+ 	if q.Op == "upload" {
+ 		return r.RootName == "" && r.Stored && len(r.Entries) == 0 && !r.Truncated && !r.UploadAllowed
+diff --git a/server/internal/webui/static/app.js b/server/internal/webui/static/app.js
+index 96f1863..c6f213a 100644
+--- a/server/internal/webui/static/app.js
++++ b/server/internal/webui/static/app.js
+@@ -144,17 +144,19 @@ views.files=async()=>{
+   const state=fileState,view=Symbol('file-view');state.view=view;
+   const active=()=>admin()&&me?.id===actor&&page==='files'&&fileState===state&&state.view===view;
+   const station=E('select',{'aria-label':'Рабочая станция'},E('option',{value:''},'Выберите агента'),...agents.slice().sort((a,b)=>Number(b.status==='online')-Number(a.status==='online')||a.hostname.localeCompare(b.hostname)).map(a=>E('option',{value:a.id},a.hostname+' · '+(states[a.status]||a.status))));
++  const folders=[['StationShare','StationShare'],['Documents','Документы'],['Desktop','Рабочий стол'],['Downloads','Загрузки'],['Pictures','Изображения'],['Music','Музыка'],['Videos','Видео']];
++  const folder=E('select',{'aria-label':'Папка',disabled:true},E('option',{value:''},'Выберите папку'),...folders.map(([id,label])=>E('option',{value:id},label)));
+   const body=E('div',{class:'file-body'}),label=E('div',{class:'file-path','aria-label':'Текущий каталог'}),status=E('p',{class:'file-status muted',role:'status'});
+   const picker=E('input',{type:'file',accept:'.txt,.csv,.pdf,.png,.jpg,.jpeg',multiple:true,hidden:true,'aria-label':'Отправить файлы'});
+   const upload=E('button',{type:'button',class:'primary',hidden:true,on:{click:()=>picker.click()}},'Загрузить');
+   const area=E('div',{class:'file-area'},body),hint=E('p',{class:'file-hint muted',hidden:true},'Перетащите TXT, CSV, PDF, PNG или JPEG до 512 КиБ');
+   let generation=0,copying=false,ready=false,entries=[],truncated=false,uploadAllowed=false,rootName='Разрешённая папка';
+-  function controls(){station.disabled=copying;upload.hidden=!ready||!uploadAllowed;upload.disabled=copying;picker.disabled=!ready||!uploadAllowed||copying;hint.hidden=!ready||!uploadAllowed;area.classList.toggle('can-drop',ready&&uploadAllowed&&!copying);}
++  function controls(){station.disabled=copying;folder.disabled=copying||!state.agent;upload.hidden=!ready||!uploadAllowed;upload.disabled=copying;picker.disabled=!ready||!uploadAllowed||copying;hint.hidden=!ready||!uploadAllowed;area.classList.toggle('can-drop',ready&&uploadAllowed&&!copying);}
+   function dest(){return (agents.find(a=>a.id===state.agent)?.hostname||'Станция')+' / '+rootName+(state.path?'/'+state.path:'');}
+   function navigateFolder(path){if(copying||!active())return;state.path=path;return refresh();}
+   function pathLabel(){
+     const parts=(state.path||'').split('/').filter(Boolean);
+-    if(!state.agent){label.replaceChildren();label.hidden=true;return;}
++    if(!state.agent||!state.folder){label.replaceChildren();label.hidden=true;return;}
+     label.hidden=false;
+     label.replaceChildren(link(rootName,()=>navigateFolder('')),...parts.flatMap((part,i)=>[E('span',{class:'muted','aria-hidden':'true'},'/'),link(part,()=>navigateFolder(parts.slice(0,i+1).join('/')))]));
+   }
+@@ -166,29 +168,33 @@ views.files=async()=>{
+     body.replaceChildren(rows.length?table(['Имя','Размер','Изменён'],rows):empty('Папка пуста'),E('small',{},items.length+' записей'+(truncated?' · показаны первые 200 записей каталога':'')));
+   }
+   async function refresh(){
+-    if(copying||!active())return;const token=++generation,id=state.agent,path=state.path||'';
++    if(copying||!active())return;const token=++generation,id=state.agent,scope=state.folder,path=state.path||'';
+     ready=false;uploadAllowed=false;entries=[];pathLabel();controls();
+     if(!id){body.replaceChildren(empty(agents.length?'Выберите агента':'Нет зарегистрированных станций'));status.textContent='';return;}
++    if(!scope){body.replaceChildren(empty('Выберите папку для запроса доступа'));status.textContent='';return;}
+     body.replaceChildren(empty('Загрузка каталога… Если потребуется, подтвердите доступ в окне на рабочей станции.'));status.textContent='';
+     try{
+-      const data=await api('/agents/'+encodeURIComponent(id)+'/share/list','POST',{path});
++      const data=await api('/agents/'+encodeURIComponent(id)+'/share/list','POST',{folder:scope,path});
+       if(!active()||token!==generation)return;
+       rootName=maintenanceData.validDropName(data.root_name)?data.root_name:'StationShare';entries=maintenanceData.liveEntries(data.entries||[]);truncated=!!data.truncated;uploadAllowed=data.upload_allowed===true;ready=true;
+       status.textContent=uploadAllowed?'':'Только просмотр · загрузка разрешена только в StationShare';draw();
+     }catch(e){if(!active()||token!==generation)return;body.replaceChildren(empty(e.message));status.textContent='';controls();}
+   }
+-  if(!agents.some(a=>a.id===state.agent)){state.agent='';state.path='';}
++  if(!agents.some(a=>a.id===state.agent)){state.agent='';state.folder='';state.path='';}
+   station.value=state.agent||'';
+-  station.addEventListener('change',()=>{if(copying)return;state.agent=station.value;state.path='';rootName='Разрешённая папка';refresh()});
++  if(!folders.some(([id])=>id===state.folder))state.folder='';
++  folder.value=state.folder||'';
++  station.addEventListener('change',()=>{if(copying)return;state.agent=station.value;state.folder='';folder.value='';state.path='';rootName='Разрешённая папка';refresh()});
++  folder.addEventListener('change',()=>{if(copying)return;state.folder=folder.value;state.path='';rootName='Разрешённая папка';refresh()});
+   async function copyFiles(files){
+     if(!active()||!ready||!uploadAllowed||copying||!files.length)return;
+     if(files.length>5)throw Error('Не более пяти файлов за операцию');
+-    const id=state.agent,path=state.path||'',destination=dest(),prepared=[];
++    const id=state.agent,scope=state.folder,path=state.path||'',destination=dest(),prepared=[];
+     for(const file of files){if(!maintenanceData.validUpload(file.name,file.size))throw Error('Разрешены TXT, CSV, PDF, PNG и JPEG до 512 КиБ: '+file.name);prepared.push(file);}
+-    if(!active()||!ready||!uploadAllowed||copying||state.agent!==id||(state.path||'')!==path)return;
++    if(!active()||!ready||!uploadAllowed||copying||state.agent!==id||state.folder!==scope||(state.path||'')!==path)return;
+     if(!confirm('Отправить '+prepared.length+' файл(ов) в '+destination+'? Существующие файлы не будут заменены.'))return;
+     copying=true;controls();let done=0;
+-    try{for(const file of prepared){if(!active())break;status.textContent='Ожидается подтверждение на станции: '+file.name;const bytes=new Uint8Array(await file.arrayBuffer());if(bytes.length!==file.size||!maintenanceData.validUpload(file.name,bytes.length))throw Error('Файл изменился или превышает лимит');const chunks=[];for(let i=0;i<bytes.length;i+=8192)chunks.push(String.fromCharCode(...bytes.subarray(i,i+8192)));if(!active())break;const result=await api('/agents/'+encodeURIComponent(id)+'/share/upload','POST',{path,name:file.name,content:btoa(chunks.join(''))});if(!result.stored)throw Error('Станция не подтвердила запись');done++;status.textContent='Отправлено: '+done+' / '+prepared.length;}if(active())notify('Станция подтвердила запись: '+done+' файл(ов)');}
++    try{for(const file of prepared){if(!active())break;status.textContent='Ожидается подтверждение на станции: '+file.name;const bytes=new Uint8Array(await file.arrayBuffer());if(bytes.length!==file.size||!maintenanceData.validUpload(file.name,bytes.length))throw Error('Файл изменился или превышает лимит');const chunks=[];for(let i=0;i<bytes.length;i+=8192)chunks.push(String.fromCharCode(...bytes.subarray(i,i+8192)));if(!active())break;const result=await api('/agents/'+encodeURIComponent(id)+'/share/upload','POST',{folder:scope,path,name:file.name,content:btoa(chunks.join(''))});if(!result.stored)throw Error('Станция не подтвердила запись');done++;status.textContent='Отправлено: '+done+' / '+prepared.length;}if(active())notify('Станция подтвердила запись: '+done+' файл(ов)');}
+     catch(e){if(active())notify('Подтверждено: '+done+'. '+e.message)}finally{copying=false;if(active()){controls();await refresh()}}
+   }
+   area.addEventListener('dragover',e=>{e.preventDefault();const allowed=ready&&uploadAllowed&&!copying;if(e.dataTransfer)e.dataTransfer.dropEffect=allowed?'copy':'none';area.classList.toggle('drag-over',allowed)});
+@@ -196,7 +202,7 @@ views.files=async()=>{
+   area.addEventListener('drop',e=>{e.preventDefault();area.classList.remove('drag-over');copyFiles([...e.dataTransfer.files]).catch(x=>notify(x.message))});
+   picker.addEventListener('change',async()=>{try{await copyFiles([...picker.files])}catch(e){notify(e.message)}finally{picker.value=''}});
+   refresh();
+-  return E('section',{class:'panel file-manager'},E('div',{class:'file-toolbar'},station,upload,picker),label,area,hint,status);
++  return E('section',{class:'panel file-manager'},E('div',{class:'file-toolbar'},station,folder,upload,picker),label,area,hint,status);
+ };
+ views.applications=async()=>{
+   if(!admin())return empty('Требуются права администратора');
