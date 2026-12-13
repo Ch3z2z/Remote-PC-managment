@@ -4,6 +4,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,14 +19,17 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 type identity struct {
-	ID    string `json:"agent_id"`
-	Token string `json:"token"`
-	URL   string `json:"url"`
+	ID          string `json:"agent_id"`
+	Token       string `json:"token"`
+	URL         string `json:"url"`
+	Certificate string `json:"client_certificate,omitempty"`
+	PrivateKey  string `json:"client_private_key,omitempty"`
 }
 type lease struct {
 	ID    string    `json:"target_id"`
@@ -34,9 +38,10 @@ type lease struct {
 	Until time.Time `json:"lease_until"`
 }
 type client struct {
-	base string
-	http *http.Client
-	id   identity
+	base        string
+	http        *http.Client
+	id          identity
+	certificate atomic.Pointer[tls.Certificate]
 }
 
 func (c *client) call(ctx context.Context, path string, body any, extra map[string]string, out any) error {
@@ -126,7 +131,11 @@ func run(ctx context.Context) error {
 	if u.Scheme != "https" && (u.Scheme != "http" || (u.Hostname() != "localhost" && u.Hostname() != "127.0.0.1" && u.Hostname() != "::1")) {
 		return errors.New("HTTPS required except loopback")
 	}
-	c := client{base: base, http: &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	c := client{base: base}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetClientCertificate: c.getCertificate}
+	c.http = &http.Client{Transport: transport, Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	defer c.http.CloseIdleConnections()
 	path := os.Getenv("RMM_STATE")
 	if path == "" {
 		dir, e := os.UserConfigDir()
@@ -148,20 +157,36 @@ func run(ctx context.Context) error {
 		if e = os.MkdirAll(filepath.Dir(path), 0700); e != nil {
 			return e
 		}
+		privateKey, csr, e := newCertificateRequest()
+		if e != nil {
+			return e
+		}
 		f, e := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if e != nil {
 			return e
 		}
 		host, _ := os.Hostname()
-		e = c.call(ctx, "/api/v1/agents/register", map[string]any{"hostname": host, "protocol_version": 2, "os_info": map[string]any{"os": runtime.GOOS, "arch": runtime.GOARCH, "logical_cpus": runtime.NumCPU()}}, map[string]string{"X-Enrollment-Token": enroll}, &c.id)
+		e = c.call(ctx, "/api/v1/agents/register", map[string]any{
+			"hostname": host, "protocol_version": 2, "certificate_request": csr,
+			"os_info": map[string]any{"os": runtime.GOOS, "arch": runtime.GOARCH, "logical_cpus": runtime.NumCPU()},
+		}, map[string]string{"X-Enrollment-Token": enroll}, &c.id)
 		if e == nil {
 			c.id.URL = base
-			e = json.NewEncoder(f).Encode(c.id)
-			if e == nil {
-				e = f.Sync()
+			if c.id.Certificate != "" {
+				c.id.PrivateKey = privateKey
 			}
+			e = validateIdentity(c.id)
 		}
-		f.Close()
+		if e == nil {
+			e = json.NewEncoder(f).Encode(c.id)
+		}
+		if e == nil {
+			e = f.Sync()
+		}
+		closeErr := f.Close()
+		if e == nil {
+			e = closeErr
+		}
 		if e != nil {
 			os.Remove(path)
 			return e
@@ -171,6 +196,20 @@ func run(ctx context.Context) error {
 	} else {
 		return e
 	}
+	if e := validateIdentity(c.id); e != nil {
+		return e
+	}
+	if c.id.Certificate != "" {
+		certificate, e := c.id.keyPair()
+		if e != nil {
+			return e
+		}
+		if !time.Now().Before(certificate.Leaf.NotAfter) {
+			return errors.New("agent certificate expired; request a new enrollment and use a new state file")
+		}
+		c.certificate.Store(certificate)
+		c.http.CloseIdleConnections()
+	}
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -178,6 +217,9 @@ func run(ctx context.Context) error {
 		heart := time.NewTicker(30 * time.Second)
 		defer heart.Stop()
 		for {
+			if err := c.renewCertificate(ctx, path); err != nil && ctx.Err() == nil {
+				log.Print("certificate renewal: ", err)
+			}
 			if err := c.heartbeat(ctx); err != nil && ctx.Err() == nil {
 				log.Print(err)
 			}

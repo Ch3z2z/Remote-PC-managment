@@ -79,6 +79,7 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o station-agent.exe ./cmd/agen
 ```bash
 export RMM_URL=https://rmm.example.com
 read -rs RMM_ENROLLMENT; export RMM_ENROLLMENT
+chmod +x station-agent
 ./station-agent
 ```
 
@@ -91,6 +92,8 @@ $env:RMM_ENROLLMENT = Read-Host 'One-time enrollment token'
 ```
 
 После регистрации удалите `RMM_ENROLLMENT` из оболочки. Агент сохраняет идентификатор и секрет в каталоге конфигурации пользователя (`RMM_STATE` позволяет задать файл вручную). Linux — права 0600; на Windows защитите каталог ACL учетной записи. Следующий запуск требует только `RMM_URL`. Изменение домена требует контролируемой миграции идентичности или новой регистрации. По умолчанию агент работает в foreground, без установки службы/автозапуска.
+
+Сборка Docker-образа компилирует агенты Windows x64 и Linux x64 вместе с сервером. В диалоге подключения администратор может скачать оба бинарника. Для публичного HTTPS через Nginx доступен [режим mTLS для агентов](docs/AGENT-MTLS.md).
 
 Агент раз в 30 сек. отправляет телеметрию, раз в 10 сек. проверяет очередь и исполняет **только** три встроенные read-only операции: `health_check`, `collect_telemetry`, `inventory_summary`. Linux инвентаризирует dpkg/rpm/apk, Windows — доступные HKLM uninstall DisplayName; список ограничен размером и не охватывает все portable/UWP/user-local приложения. Диски: корневой раздел Linux / системный диск Windows, не все физические тома. Агент использует HTTPS REST; backend сохраняет отдельный WebSocket transport для совместимых агентов. Исходный Rust-агент не переписан и не проверен с новой регистрацией и v2 leases. Для существующих станций требуется адаптация или контролируемая повторная регистрация. Произвольные shell/PowerShell команды, передача файлов, видеопоток и скрытые действия не реализованы.
 

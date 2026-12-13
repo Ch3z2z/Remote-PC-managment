@@ -17,6 +17,8 @@ type Config struct {
 	JWT, Heartbeat, TelemetryCache     time.Duration
 	RetentionDays, UserRate, AgentRate int
 	CPU, RAM                           float64
+	AgentMTLS                          bool
+	AgentProxySecret                   string
 }
 
 func Load() (Config, error) {
@@ -36,6 +38,16 @@ func Load() (Config, error) {
 		if c.ProxyIP == nil {
 			return c, fmt.Errorf("invalid TRUSTED_PROXY_IP")
 		}
+	}
+	if v := os.Getenv("AGENT_MTLS_ENABLED"); v != "" {
+		c.AgentMTLS, e = strconv.ParseBool(v)
+		if e != nil {
+			return c, fmt.Errorf("invalid AGENT_MTLS_ENABLED")
+		}
+	}
+	c.AgentProxySecret = os.Getenv("AGENT_MTLS_PROXY_SECRET")
+	if c.AgentMTLS && (!c.Secure || c.ProxyIP == nil || len(c.AgentProxySecret) < 32) {
+		return c, fmt.Errorf("agent mTLS requires HTTPS PUBLIC_URL, TRUSTED_PROXY_IP and at least 32 bytes in AGENT_MTLS_PROXY_SECRET")
 	}
 	n := func(k string, d, lo, hi int) int {
 		v := os.Getenv(k)

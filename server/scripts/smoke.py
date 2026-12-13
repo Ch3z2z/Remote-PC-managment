@@ -51,6 +51,16 @@ def main():
     assert call("GET", me, opener=browser)["role"] == "admin"
     call("POST", logout, {}, status=403, opener=browser)
 
+    downloads = "/api/v1/agent-downloads/"
+    call("GET", downloads + "linux-amd64", status=401)
+    for target, filename, magic in (
+        ("windows-amd64", "station-agent.exe", b"MZ"),
+        ("linux-amd64", "station-agent", b"\x7fELF"),
+    ):
+        with browser.open(request("GET", downloads + target), timeout=10) as binary:
+            assert binary.headers.get_filename() == filename
+            assert binary.read(len(magic)) == magic
+
     api_login = call("POST", login, credentials)
     user = {"Authorization": "Bearer " + api_login["access_token"]}
     suffix = uuid.uuid4().hex[:8]

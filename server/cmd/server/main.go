@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"rmm.local/server/internal/agentpki"
 	"rmm.local/server/internal/agents"
 	"rmm.local/server/internal/auth"
 	"rmm.local/server/internal/config"
@@ -35,6 +36,13 @@ func run() error {
 	key := os.Getenv("JWT_SECRET")
 	if len(key) < 32 {
 		return errors.New("JWT_SECRET must be at least 32 bytes")
+	}
+	var authority *agentpki.Authority
+	if cfg.AgentMTLS {
+		authority, e = agentpki.Open(platform.Env("AGENT_CA_DIR", "/var/lib/station/agent-pki"))
+		if e != nil {
+			return e
+		}
 	}
 	db, e := pgxpool.New(ctx, os.Getenv("DATABASE_URL"))
 	if e != nil {
@@ -68,7 +76,7 @@ func run() error {
 	ag := agents.Service{DB: db, Redis: r, Bus: bus, TTL: cfg.Heartbeat}
 	jo := jobs.Service{DB: db, Bus: bus}
 	met := httpapi.NewMetrics()
-	api := httpapi.API{Auth: au, Agents: ag, Telemetry: telemetry.Service{DB: db, Redis: r, Bus: bus, CacheTTL: cfg.TelemetryCache, CPUThreshold: cfg.CPU, RAMThreshold: cfg.RAM}, Groups: groups.Service{DB: db, Bus: bus}, Jobs: jo, Redis: r, Metrics: met, Root: ctx, Config: cfg}
+	api := httpapi.API{Auth: au, Agents: ag, Telemetry: telemetry.Service{DB: db, Redis: r, Bus: bus, CacheTTL: cfg.TelemetryCache, CPUThreshold: cfg.CPU, RAMThreshold: cfg.RAM}, Groups: groups.Service{DB: db, Bus: bus}, Jobs: jo, Redis: r, Metrics: met, Root: ctx, Config: cfg, AgentCA: authority, AgentBinaries: os.Getenv("AGENT_BINARIES_DIR")}
 	go func() {
 		t := time.NewTicker(time.Hour)
 		defer t.Stop()

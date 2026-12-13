@@ -56,42 +56,58 @@ func (s Service) Enrollment(ctx context.Context, actor string) (string, error) {
 	}
 	return t, tx.Commit(ctx)
 }
-func (s Service) Register(ctx context.Context, enroll, host string, os json.RawMessage, version int) (string, string, error) {
+
+type Registration struct {
+	ID          string `json:"agent_id"`
+	Token       string `json:"token"`
+	Certificate string `json:"client_certificate,omitempty"`
+}
+
+func (s Service) Register(ctx context.Context, enroll, host string, os json.RawMessage, version int, issue func(string) (string, error)) (Registration, error) {
+	var registration Registration
 	if !hostname.MatchString(host) || !json.Valid(os) || len(enroll) != 64 || version < 1 || version > 2 {
-		return "", "", platform.ErrInvalid
+		return registration, platform.ErrInvalid
 	}
 	token, e := platform.Secret()
 	if e != nil {
-		return "", "", e
+		return registration, e
 	}
 	h := "sha256:" + platform.Digest(token)
 	tx, e := s.DB.Begin(ctx)
 	if e != nil {
-		return "", "", e
+		return registration, e
 	}
 	defer tx.Rollback(ctx)
 	tag, e := tx.Exec(ctx, `UPDATE enrollments SET used_at=now() WHERE token_hash=$1 AND used_at IS NULL AND expires_at>now()`, platform.Digest(enroll))
 	if e != nil {
-		return "", "", e
+		return registration, e
 	}
 	if tag.RowsAffected() != 1 {
-		return "", "", platform.ErrUnauthorized
+		return registration, platform.ErrUnauthorized
 	}
 	var id string
 	e = tx.QueryRow(ctx, `INSERT INTO agents(hostname,token_hash,os_info,protocol_version) VALUES($1,$2,$3,$4) RETURNING id::text`, host, h, os, version).Scan(&id)
 	if e != nil {
-		return "", "", e
+		return registration, e
+	}
+	if issue != nil {
+		registration.Certificate, e = issue(id)
+		if e != nil {
+			return Registration{}, e
+		}
 	}
 	_, e = tx.Exec(ctx, `INSERT INTO audit_log(actor,action,target) VALUES($1,'agent.registered',$1)`, id)
 	if e != nil {
-		return "", "", e
+		return Registration{}, e
 	}
 	if e = tx.Commit(ctx); e != nil {
-		return "", "", e
+		return Registration{}, e
 	}
 	s.Redis.Del(ctx, cacheKey)
 	s.Bus.Publish(ctx, "agent.registered", id, nil)
-	return id, token, nil
+	registration.ID = id
+	registration.Token = token
+	return registration, nil
 }
 func (s Service) Verify(ctx context.Context, id, token string) (int, error) {
 	if len(id) != 36 || len(token) == 0 || len(token) > 72 {

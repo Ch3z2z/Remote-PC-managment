@@ -4,6 +4,8 @@ All paths under `/api/v1` unless specified. See `API.md` for baseline JWT, regis
 
 Browser: POST `/auth/login` with JSON username/password, header `X-RMM-Browser: 1`, same Origin as PUBLIC_URL. Response sets `rmm_session` HttpOnly cookie. GETs accept cookie; mutation requests require same Origin and header. Programmatic clients may omit browser header and receive access_token; use `Authorization: Bearer ...`. EventSource `/events` supports same-origin cookie or a fetch-based SSE client with bearer. Cookie is revoked and cleared on logout. `/auth/me` returns id, username, role.
 
+Agent binaries are available to administrators at `/api/v1/agent-downloads/windows-amd64` and `/api/v1/agent-downloads/linux-amd64` in the Docker deployment. With [agent mTLS](AGENT-MTLS.md) enabled, enrollment requires `certificate_request` (PEM CSR) and returns `client_certificate` (PEM). To renew, an authenticated agent sends a new CSR to `POST /api/v2/agent/certificate` over mTLS. Read the public agent CA at `/agent-ca.crt`.
+
 | Method | Path | Minimum role | Description |
 |---|---|---|---|
 | GET | /overview | viewer | counts |

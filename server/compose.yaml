@@ -73,12 +73,16 @@ services:
       ALERT_RAM_PERCENT: ${ALERT_RAM_PERCENT:-90}
       USER_RATE_PER_MINUTE: ${USER_RATE_PER_MINUTE:-240}
       AGENT_RATE_PER_MINUTE: ${AGENT_RATE_PER_MINUTE:-120}
+      AGENT_MTLS_ENABLED: ${AGENT_MTLS_ENABLED:-false}
+      AGENT_MTLS_PROXY_SECRET: ${AGENT_MTLS_PROXY_SECRET:-}
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
     networks: [app]
     read_only: true
     tmpfs: [/tmp]
+    volumes:
+      - agentpki:/var/lib/station/agent-pki
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     restart: unless-stopped
@@ -122,6 +126,7 @@ networks:
   edge: {}
   monitor: {}
 volumes:
+  agentpki:
   pgdata:
   redisdata:
   prometheusdata:

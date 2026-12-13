@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"rmm.local/server/internal/agentpki"
 	"rmm.local/server/internal/agents"
 	"rmm.local/server/internal/auth"
 	"rmm.local/server/internal/config"
@@ -27,15 +28,17 @@ import (
 )
 
 type API struct {
-	Auth      auth.Service
-	Agents    agents.Service
-	Telemetry telemetry.Service
-	Groups    groups.Service
-	Jobs      jobs.Service
-	Redis     *redis.Client
-	Metrics   *Metrics
-	Root      context.Context
-	Config    config.Config
+	Auth          auth.Service
+	Agents        agents.Service
+	Telemetry     telemetry.Service
+	Groups        groups.Service
+	Jobs          jobs.Service
+	Redis         *redis.Client
+	Metrics       *Metrics
+	Root          context.Context
+	Config        config.Config
+	AgentCA       *agentpki.Authority
+	AgentBinaries string
 }
 type handler func(http.ResponseWriter, *http.Request, *auth.Claims)
 
@@ -99,6 +102,11 @@ func (a API) ip(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	if a.Config.ProxyIP != nil && a.Config.ProxyIP.Equal(net.ParseIP(h)) {
+		if a.trustedAgentProxy(r) {
+			if p := net.ParseIP(r.Header.Get("X-RMM-Client-IP")); p != nil {
+				return p.String()
+			}
+		}
 		if p := net.ParseIP(r.Header.Get("X-Real-IP")); p != nil {
 			return p.String()
 		}
@@ -162,6 +170,10 @@ func (a API) agent(h func(http.ResponseWriter, *http.Request, string, int)) http
 			fail(w, platform.ErrUnauthorized)
 			return
 		}
+		if a.AgentCA != nil && a.agentCertificate(r, id) != nil {
+			fail(w, platform.ErrUnauthorized)
+			return
+		}
 		v, e := a.Agents.Verify(r.Context(), id, r.Header.Get("X-Agent-Token"))
 		if e != nil {
 			fail(w, e)
@@ -190,6 +202,7 @@ func (a API) Routes() http.Handler {
 		result(w, map[string]any{"token": t, "expires_in": 600}, e)
 	}))
 	m.HandleFunc("POST /api/v1/agents/register", a.register)
+	a.agentSetupRoutes(m)
 	m.HandleFunc("GET /api/v1/agents/{$}", a.user("viewer", func(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 		v, e := a.Agents.List(r.Context())
 		result(w, v, e)
@@ -315,6 +328,10 @@ func (a API) login(w http.ResponseWriter, r *http.Request) {
 	result(w, map[string]any{"access_token": t, "expires_in": int(a.Config.JWT.Seconds())}, e)
 }
 func (a API) register(w http.ResponseWriter, r *http.Request) {
+	if a.AgentCA != nil && !a.trustedAgentProxy(r) {
+		fail(w, platform.ErrUnauthorized)
+		return
+	}
 	if !a.limit(w, r, "register:"+a.ip(r), 10, time.Hour) {
 		return
 	}
@@ -322,6 +339,7 @@ func (a API) register(w http.ResponseWriter, r *http.Request) {
 		Hostname string          `json:"hostname"`
 		OS       json.RawMessage `json:"os_info"`
 		Version  int             `json:"protocol_version"`
+		CSR      string          `json:"certificate_request"`
 	}
 	if !decode(w, r, &x) {
 		return
@@ -329,12 +347,16 @@ func (a API) register(w http.ResponseWriter, r *http.Request) {
 	if x.Version == 0 {
 		x.Version = 1
 	}
-	id, t, e := a.Agents.Register(r.Context(), r.Header.Get("X-Enrollment-Token"), x.Hostname, x.OS, x.Version)
+	var issue func(string) (string, error)
+	if a.AgentCA != nil {
+		issue = func(id string) (string, error) { return a.issueCertificate(id, x.CSR) }
+	}
+	registration, e := a.Agents.Register(r.Context(), r.Header.Get("X-Enrollment-Token"), x.Hostname, x.OS, x.Version, issue)
 	if e != nil {
 		fail(w, e)
 		return
 	}
-	write(w, 201, map[string]string{"agent_id": id, "token": t})
+	write(w, 201, registration)
 }
 func (a API) heartbeat(w http.ResponseWriter, r *http.Request, id string, v int) {
 	var x struct {
@@ -406,6 +428,10 @@ func (a API) sse(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 var upgrader = websocket.Upgrader{HandshakeTimeout: 5 * time.Second, CheckOrigin: func(r *http.Request) bool { return r.Header.Get("Origin") == "" }}
 
 func (a API) ws(w http.ResponseWriter, r *http.Request) {
+	if a.AgentCA != nil && (!a.trustedAgentProxy(r) || r.Header.Get("X-RMM-Client-Verify") != "SUCCESS") {
+		fail(w, platform.ErrUnauthorized)
+		return
+	}
 	if !a.limit(w, r, "ws:"+a.ip(r), 30, time.Minute) {
 		return
 	}
@@ -421,6 +447,9 @@ func (a API) ws(w http.ResponseWriter, r *http.Request) {
 		Token string `json:"token"`
 	}
 	if conn.ReadJSON(&x) != nil {
+		return
+	}
+	if a.AgentCA != nil && a.agentCertificate(r, x.ID) != nil {
 		return
 	}
 	ctx, cancel := context.WithCancel(a.Root)
@@ -467,6 +496,9 @@ func (a API) ws(w http.ResponseWriter, r *http.Request) {
 		}
 		if msg.Type != "sysinfo" && msg.Type != "pong" && msg.Type != "heartbeat" {
 			continue
+		}
+		if a.AgentCA != nil && a.agentCertificate(r, x.ID) != nil {
+			return
 		}
 		if e = a.Agents.Touch(ctx, x.ID); e != nil {
 			return

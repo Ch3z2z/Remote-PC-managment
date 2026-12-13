@@ -19,11 +19,20 @@ for k in ('WEB_HTTP_PORT','WEB_HTTPS_PORT','GRAFANA_PORT','PROMETHEUS_PORT'):
 try:
     u=urlsplit(e.get('PUBLIC_URL',''));site=e.get('SITE_ADDRESS','');local=u.hostname in ('localhost','127.0.0.1','::1')
     if u.scheme not in ('http','https') or not u.hostname or u.path not in ('','/') or u.query or u.fragment or u.username:errors.append('PUBLIC_URL must be an origin')
-    if not local:
+    reverse_proxy = site == ':80' and e.get('WEB_BIND') in ('127.0.0.1','::1') and u.scheme == 'https' and u.port in (None, 443)
+    if not local and not reverse_proxy:
         if u.scheme!='https' or u.port not in (None, 443) or site!=u.hostname or e.get('WEB_HTTP_PORT')!='80' or e.get('WEB_HTTPS_PORT')!='443':errors.append('Public deployment: HTTPS domain SITE_ADDRESS and ports 80/443 required in standard configuration')
         if e.get('WEB_BIND') not in ('0.0.0.0','::'):errors.append('Public deployment: set WEB_BIND=0.0.0.0 (or valid public bind)')
     elif u.scheme=='http' and (u.port or 80)!=int(e.get('WEB_HTTP_PORT','8080')):errors.append('PUBLIC_URL port must match WEB_HTTP_PORT')
     if local and u.scheme=='http' and e.get('WEB_BIND') not in ('127.0.0.1','::1'):errors.append('Local HTTP must bind to loopback')
+    mtls = e.get('AGENT_MTLS_ENABLED', 'false').lower()
+    if mtls not in ('true', 'false'):
+        errors.append('AGENT_MTLS_ENABLED must be true or false')
+    elif mtls == 'true':
+        if not reverse_proxy:
+            errors.append('Agent mTLS requires a public HTTPS origin with the Compose proxy on loopback')
+        if not re.fullmatch(r'[0-9a-fA-F]{64}', e.get('AGENT_MTLS_PROXY_SECRET', '')):
+            errors.append('AGENT_MTLS_PROXY_SECRET must be a 64-digit hexadecimal secret')
     if e.get('MONITOR_BIND') not in ('127.0.0.1','::1'):errors.append('Monitoring must bind to loopback in default configuration')
     subnet = ipaddress.IPv4Network(e['RMM_SUBNET'])
     dynamic_range = ipaddress.IPv4Network(e['RMM_IP_RANGE'])
