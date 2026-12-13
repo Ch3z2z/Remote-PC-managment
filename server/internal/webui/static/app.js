@@ -1,6 +1,7 @@
 'use strict';
 const $=s=>document.querySelector(s), E=(tag,attrs={},...children)=>{const n=document.createElement(tag);for(const [k,v] of Object.entries(attrs)){if(k==='class')n.className=v;else if(k==='on')Object.entries(v).forEach(([ev,fn])=>n.addEventListener(ev,fn));else if(k==='checked')n.checked=v;else if(v!==undefined&&v!==false)n.setAttribute(k,v===true?'':v)}for(const c of children.flat(Infinity))if(c!==null&&c!==undefined)n.append(c instanceof Node?c:document.createTextNode(String(c)));return n};
 const pages=[['overview','◫','Обзор'],['agents','▣','Рабочие станции'],['groups','▦','Группы'],['jobs','◷','Задания'],['templates','▤','Шаблоны'],['alerts','◇','Оповещения'],['users','♙','Пользователи','admin'],['audit','≡','Журнал аудита','admin']];
+const pagePath = id => id === 'overview' ? '/' : '/' + id;
 const kinds={collect_telemetry:'Сбор телеметрии',health_check:'Проверка состояния',inventory_summary:'Инвентаризация ПО'}, states={online:'В сети',offline:'Не в сети',queued:'В очереди',leased:'Получено',running:'Выполняется',succeeded:'Успешно',failed:'Ошибка',timed_out:'Тайм-аут',cancelled:'Отменено'};let me=null, page='overview', source=null, seq=0, timer=null, filter='', statusFilter='', eventFeed=[], toastTimer;
 const date=x=>x?new Date(x).toLocaleString('ru-RU'):'—', short=x=>String(x||'').slice(0,8), pct=x=>Number.isFinite(x)?x.toFixed(1)+'%':'—', admin=()=>me?.role==='admin', operator=()=>['admin','operator'].includes(me?.role);
 function notify(msg){$('#toast').textContent=msg;$('#toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('#toast').hidden=true,5000)}
@@ -13,11 +14,51 @@ function close(){if($('#modal').open)$('#modal').close()}
 function field(label,name,type='text',value='',opts={}){return E('label',{},label,E('input',{name,type,value,...opts}))}
 function selectField(label,name,items){return E('label',{},label,E('select',{name},items.map(([v,t])=>E('option',{value:v},t))))}
 function form(fields,submit,text='Сохранить'){const f=E('form',{class:'stack'},fields,E('button',{class:'primary'},text));f.addEventListener('submit',async ev=>{ev.preventDefault();const b=f.querySelector('button.primary');b.disabled=true;try{await submit(new FormData(f));close();notify('Изменения сохранены');render()}catch(e){notify(e.message)}finally{b.disabled=false}});return f}
-function showLogin(){me=null;seq++;source?.close();source=null;clearTimeout(timer);timer=null;eventFeed=[];$('#shell').hidden=true;$('#login').hidden=false;close()}
-async function start(){try{me=await api('/auth/me');$('#login').hidden=true;$('#shell').hidden=false;$('#who').replaceChildren(E('strong',{},me.username),E('div',{class:'muted'},me.role));switchPage('overview');connect()}catch(e){showLogin();if(e.status!==401)$('#login-error').textContent='Сервер недоступен: '+e.message}}
+function showLogin(){me=null;seq++;source?.close();source=null;clearTimeout(timer);timer=null;eventFeed=[];$('#shell').hidden=true;$('#login').hidden=false;document.title='Вход — Station';close()}
+async function start(){try{me=await api('/auth/me');$('#login').hidden=true;$('#shell').hidden=false;$('#who').replaceChildren(E('strong',{},me.username),E('div',{class:'muted'},me.role));buildNavigation();showLocation();connect()}catch(e){showLogin();if(e.status!==401)$('#login-error').textContent='Сервер недоступен: '+e.message}}
 $('#login-form').addEventListener('submit',async e=>{e.preventDefault();const f=new FormData(e.target);$('#login-error').textContent='';try{await api('/auth/login','POST',Object.fromEntries(f));e.target.reset();await start()}catch(e){$('#login-error').textContent=e.message}});
 $('#logout').addEventListener('click',async()=>{try{await api('/auth/logout','POST',{});showLogin()}catch(e){notify(e.message)}});$('#refresh').addEventListener('click',()=>render());
-function switchPage(p){page=p;filter='';statusFilter='';$('#nav').replaceChildren(...pages.filter(x=>!x[3]||admin()).map(([id,ic,name])=>button(E('span',{},ic),()=>switchPage(id),id===p?'active':'')).map((b,i)=>{const pg=pages.filter(x=>!x[3]||admin())[i];b.append(document.createTextNode(pg[2]));return b}));$('#page-title').textContent=pages.find(x=>x[0]===p)[2];$('#crumb').textContent=$('#page-title').textContent.toUpperCase();render()}
+function visiblePages() {
+  return pages.filter(([, , , role]) => !role || role === me?.role);
+}
+
+function buildNavigation() {
+  $('#nav').replaceChildren(...visiblePages().map(([id, icon, name]) =>
+    E('a', {href: pagePath(id), on: {click: navigate}}, E('span', {'aria-hidden': 'true'}, icon), name)));
+}
+
+function navigate(event) {
+  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  const path = event.currentTarget.pathname;
+  if (path === location.pathname) return;
+  history.pushState(null, '', path);
+  showLocation();
+}
+
+function showLocation() {
+  if (!me) return;
+  const current = visiblePages().find(([id]) => pagePath(id) === location.pathname);
+  const [id, , name] = current || pages[0];
+  if (!current) history.replaceState(null, '', pagePath(id));
+
+  close();
+  page = id;
+  filter = '';
+  statusFilter = '';
+  for (const anchor of $('#nav').querySelectorAll('a')) {
+    const active = anchor.pathname === pagePath(page);
+    anchor.classList.toggle('active', active);
+    if (active) anchor.setAttribute('aria-current', 'page');
+    else anchor.removeAttribute('aria-current');
+  }
+  document.title = name + ' — Station';
+  $('#page-title').textContent = name;
+  $('#crumb').textContent = name.toUpperCase();
+  render();
+}
+
+window.addEventListener('popstate', showLocation);
 function connect(){source?.close();source=new EventSource('/api/v1/events');const indicator=$('#connection');source.onopen=()=>{indicator.className='connection live';indicator.replaceChildren(E('i'),' В реальном времени');schedule()};source.onerror=()=>{indicator.className='connection';indicator.replaceChildren(E('i'),' Переподключение');api('/auth/me').catch(()=>{});};source.addEventListener('resync',schedule);source.onmessage=ev=>{try{const x=JSON.parse(ev.data);if(x.type!=='telemetry.updated'){eventFeed.unshift(x);eventFeed=eventFeed.slice(0,30)}if((page==='agents'||page==='overview')||x.type.startsWith('job.')&&page==='jobs'||x.type.startsWith('alert.')&&page==='alerts'||x.type.startsWith('group.')&&page==='groups')schedule()}catch{}}}
 function schedule(){if(timer)return;timer=setTimeout(()=>{timer=null;if(me&&!$('#modal').open)render(true)},2000)}
 async function render(quiet=false){const token=++seq,p=page;const content=$('#content');if(!quiet)content.replaceChildren(empty('Загрузка…'));try{const n=await views[p]();if(token===seq){content.replaceChildren(n);$('#notice').hidden=true}}catch(e){if(token===seq){$('#notice').textContent=e.message;$('#notice').hidden=false;if(!quiet)content.replaceChildren(empty('Не удалось загрузить данные'))}}}
