@@ -447,18 +447,22 @@ func (a API) ws(w http.ResponseWriter, r *http.Request) {
 		Token string `json:"token"`
 	}
 	if conn.ReadJSON(&x) != nil {
+		slog.Warn("agent websocket closed", "stage", "auth_message")
 		return
 	}
 	if a.AgentCA != nil && a.agentCertificate(r, x.ID) != nil {
+		slog.Warn("agent websocket closed", "stage", "certificate")
 		return
 	}
 	ctx, cancel := context.WithCancel(a.Root)
 	defer cancel()
 	_, e = a.Agents.Verify(ctx, x.ID, x.Token)
 	if e != nil {
+		slog.Warn("agent websocket closed", "stage", "identity", "unauthorized", errors.Is(e, platform.ErrUnauthorized))
 		return
 	}
 	if e = a.Agents.Touch(ctx, x.ID); e != nil {
+		slog.Warn("agent websocket closed", "stage", "presence", "unauthorized", errors.Is(e, platform.ErrUnauthorized))
 		return
 	}
 	if n, e := a.Redis.SetNX(ctx, "rmm:connected-before:"+x.ID, "1", 24*time.Hour).Result(); e == nil && !n {
@@ -469,6 +473,7 @@ func (a API) ws(w http.ResponseWriter, r *http.Request) {
 	defer a.Metrics.WS.Dec()
 	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	if conn.WriteJSON(map[string]string{"type": "auth_ok"}) != nil {
+		slog.Warn("agent websocket closed", "stage", "auth_reply")
 		return
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(a.Config.Heartbeat + 5*time.Second))
@@ -487,16 +492,19 @@ func (a API) ws(w http.ResponseWriter, r *http.Request) {
 			Payload json.RawMessage `json:"payload"`
 		}
 		if conn.ReadJSON(&msg) != nil {
+			slog.Debug("agent websocket closed", "stage", "read_message")
 			return
 		}
 		ok, e := a.Auth.Limit(ctx, "ws-msg:"+x.ID, int64(a.Config.AgentRate), time.Minute)
 		if e != nil || !ok {
+			slog.Warn("agent websocket closed", "stage", "message_rate", "dependency_error", e != nil)
 			return
 		}
 		if msg.Type != "sysinfo" && msg.Type != "pong" && msg.Type != "heartbeat" && msg.Type != "v2_request" {
 			continue
 		}
 		if a.AgentCA != nil && a.agentCertificate(r, x.ID) != nil {
+			slog.Warn("agent websocket closed", "stage", "certificate_recheck")
 			return
 		}
 		if msg.Type == "v2_request" {
@@ -505,6 +513,7 @@ func (a API) ws(w http.ResponseWriter, r *http.Request) {
 			requestCtx, stop := context.WithTimeout(ctx, 10*time.Second)
 			v, e := a.Agents.Verify(requestCtx, x.ID, x.Token)
 			if e != nil || v < 2 {
+				slog.Warn("agent websocket closed", "stage", "v2_identity", "unauthorized", errors.Is(e, platform.ErrUnauthorized), "protocol_version", v)
 				stop()
 				return
 			}
@@ -512,6 +521,7 @@ func (a API) ws(w http.ResponseWriter, r *http.Request) {
 			// grant another independent quota.
 			ok, e = a.Auth.Limit(requestCtx, "agent:"+x.ID, int64(a.Config.AgentRate), time.Minute)
 			if e != nil || !ok {
+				slog.Warn("agent websocket closed", "stage", "agent_rate", "dependency_error", e != nil)
 				stop()
 				return
 			}
@@ -519,6 +529,7 @@ func (a API) ws(w http.ResponseWriter, r *http.Request) {
 			stop()
 			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if conn.WriteJSON(reply) != nil {
+				slog.Warn("agent websocket closed", "stage", "write_reply")
 				return
 			}
 			_ = conn.SetReadDeadline(time.Now().Add(a.Config.Heartbeat + 5*time.Second))
