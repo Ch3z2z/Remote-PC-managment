@@ -306,6 +306,7 @@ func (a API) Routes() http.Handler {
 	m.HandleFunc("GET /ws/agent", a.ws)
 	a.extraRoutes(m)
 	a.shareRoutes(m)
+	a.appRoutes(m)
 	m.Handle("GET /", webui.Handler())
 	return a.security(a.instrument(m))
 }

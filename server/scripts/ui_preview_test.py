@@ -22,6 +22,7 @@ def serve(route):
 mock_api = """data => {
     window.mock = data;
     window.shareRequests = [];
+    const managedApps = [{id: 'editor', name: 'editor.exe', running: false}];
     const diskFiles = [
         {name: 'Фото', directory: true, size: 0, modified: '2026-12-13T14:30:00Z'},
         {name: 'report.txt', directory: false, size: 7, modified: '2026-12-13T14:30:00Z'},
@@ -30,6 +31,13 @@ mock_api = """data => {
         const key = path.split('?')[0].replace('/api/v1', '');
         if (opt.method === 'POST') {
             const body = JSON.parse(opt.body || '{}');
+            if (key.includes('/apps/')) {
+                const action = key.split('/').at(-1);
+                if (action !== 'list' && body.id !== 'editor') throw Error('unexpected app ID');
+                if (action === 'start') managedApps[0].running = true;
+                if (action === 'close') managedApps[0].running = false;
+                return new Response(JSON.stringify({apps: managedApps}));
+            }
             if (key.includes('/share/')) {
                 const op = key.split('/').at(-1);
                 shareRequests.push({op, ...body});
@@ -113,6 +121,15 @@ with sync_playwright() as pw:
     page.goto("http://station.test/alerts")
     page.get_by_role("heading", name="Оповещения", exact=True).first.wait_for()
 
+    page.get_by_role("link", name="Программы", exact=True).click()
+    page.get_by_label("Рабочая станция", exact=True).select_option(aid)
+    page.get_by_role("button", name="Запустить editor.exe", exact=True).click()
+    page.get_by_text("Программа запущена.", exact=True).wait_for()
+    page.get_by_role("button", name="Закрыть editor.exe", exact=True).click()
+    page.get_by_text("Программа закрыта.", exact=True).wait_for()
+    if os.environ.get("STATION_APPS_SCREENSHOT"):
+        page.screenshot(path=os.environ["STATION_APPS_SCREENSHOT"], full_page=True)
+
     page.get_by_role("link", name="Файлы", exact=True).click()
     page.get_by_label("Рабочая станция", exact=True).select_option(aid)
     page.get_by_label("Что открыть").select_option("disk")
@@ -140,4 +157,4 @@ with sync_playwright() as pw:
     assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
     assert not errors, errors
     browser.close()
-    print("Mocked browser test passed: section navigation, disk approval, browsing, download, delete, upload and mobile layout")
+    print("Mocked browser test passed: app launch and close, file access and mobile layout")

@@ -391,6 +391,17 @@ dialog:has(.enrollment) { background: var(--panel); border-color: var(--line); }
 .file-upload-hint { display: block; padding-top: 11px; }
 .file-browser.drag-over { outline: 2px dashed var(--accent); outline-offset: -6px; background: #f3f8ff; }
 
+.app-help { margin-bottom: 12px; }
+.managed-apps, .installed-apps { list-style: none; padding: 0; margin: 12px 0 0; }
+.managed-apps li, .installed-apps li { padding: 10px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.managed-apps li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 12px; }
+.installed-apps { max-height: 28rem; overflow: auto; }
+@media (max-width: 460px) {
+  .managed-apps li { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+  .managed-apps li strong { grid-column: 1 / -1; }
+  .managed-apps .file-access-badge { justify-self: start; }
+}
+
 @media (max-width: 1050px) {
   .file-manager { grid-template-columns: minmax(0, 1fr); }
   .file-settings { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; }

@@ -13,7 +13,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"rmm.local/server/internal/localtools"
-	"runtime"
 	"strings"
 )
 
@@ -79,29 +78,9 @@ func run(args []string) error {
 	}
 }
 func apps(catalog string, in io.Reader, out io.Writer) error {
-	f, e := os.Open(catalog)
+	allowed, e := localtools.ReadAppCatalog(catalog)
 	if e != nil {
 		return e
-	}
-	defer f.Close()
-	b, e := io.ReadAll(io.LimitReader(f, 65537))
-	if e != nil {
-		return e
-	}
-	if len(b) > 65536 {
-		return errors.New("catalog too large")
-	}
-	var allowed map[string]string
-	if e = json.Unmarshal(b, &allowed); e != nil {
-		return e
-	}
-	if len(allowed) == 0 || len(allowed) > 100 {
-		return errors.New("catalog must have 1–100 entries")
-	}
-	for id, p := range allowed {
-		if id == "" || strings.ContainsAny(id, " \t\r\n") || !filepath.IsAbs(p) || strings.ContainsAny(p, "\x00\r\n") || (runtime.GOOS == "windows" && !strings.EqualFold(filepath.Ext(p), ".exe")) {
-			return errors.New("catalog requires simple IDs and absolute executable paths")
-		}
 	}
 	fmt.Fprintln(out, "LOCAL ONLY. Commands: list, open ID, close ID, quit. No remote input. Close terminates only a process started in this session and may lose unsaved work.")
 	type running struct {

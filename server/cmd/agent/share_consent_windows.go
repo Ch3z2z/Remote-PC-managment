@@ -4,10 +4,13 @@ package main
 
 import (
 	"context"
+	"log"
+	"os"
 	"runtime"
 	"syscall"
 	"unsafe"
 
+	"rmm.local/server/internal/localtools"
 	"rmm.local/server/internal/share"
 )
 
@@ -46,7 +49,7 @@ func shareExecutor(root, server string) func(context.Context, share.Request) sha
 	busy := make(chan struct{}, 1)
 	ask := func(ctx context.Context, text string) bool {
 		return nativeShareDialog(ctx, busy, func() bool {
-			title, e := syscall.UTF16PtrFromString("Station Agent — запрос доступа к файлам")
+			title, e := syscall.UTF16PtrFromString("Station Agent — запрос администратора")
 			if e != nil {
 				return false
 			}
@@ -61,5 +64,13 @@ func shareExecutor(root, server string) func(context.Context, share.Request) sha
 		})
 	}
 	consent := share.NewConsent(root, server, ask)
+	if file := os.Getenv("RMM_APP_CATALOG"); file != "" {
+		catalog, err := localtools.ReadAppCatalog(file)
+		if err != nil {
+			log.Print("Station apps: invalid local catalog")
+		} else {
+			consent.ConfigureApps(catalog)
+		}
+	}
 	return consent.Execute
 }

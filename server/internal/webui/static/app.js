@@ -71,7 +71,7 @@ function showLocation() {
   }
   document.title = name + ' — Station';
   $('#page-title').textContent = name;
-  $('#refresh').hidden = page === 'files';
+  $('#refresh').hidden = page === 'files' || page === 'applications';
   render();
 }
 
@@ -456,10 +456,131 @@ views.files = async () => {
     E('h2', {}, 'Доступ к файлам'), E('label', {for: 'file-station'}, 'Рабочая станция', station),
     E('label', {for: 'file-scope'}, 'Что открыть', scope), driveField, accessText, requestAccess), browser);
 };
-views.applications=async()=>{
-  if(!admin())return empty('Требуются права администратора');
-  const agents=await api('/agents/'),body=E('div'),select=E('select',{'aria-label':'Рабочая станция'},agents.map(a=>E('option',{value:a.id},a.hostname)));
-  let request=0;async function load(){const token=++request,id=select.value;if(!id){body.replaceChildren(empty('Нет станций'));return;}body.replaceChildren(empty('Загрузка…'));try{const inv=await api('/agents/'+encodeURIComponent(id)+'/inventory');if(token!==request)return;const items=Array.isArray(inv?.result?.items)?inv.result.items:[];const search=E('input',{placeholder:'Поиск установленного ПО','aria-label':'Поиск ПО'}),list=E('div');function draw(){list.replaceChildren(table(['Программа'],items.filter(x=>String(x).toLocaleLowerCase().includes(search.value.toLocaleLowerCase())).map(x=>[String(x)])))}search.addEventListener('input',draw);draw();body.replaceChildren(E('p',{class:'muted'},'Инвентаризация: '+date(inv?.at)),button('Запросить инвентаризацию',()=>jobForm([id],[],'inventory_summary'),'primary'),search,list);}catch(e){if(token===request)body.replaceChildren(empty(e.message));}}
-  select.addEventListener('change',load);await load();return E('div',{},panel('Установленное программное обеспечение',select,body),panel('Локальное управление программами',E('p',{},'station-local apps — отдельная интерактивная утилита на рабочей станции. Запуск разрешён только по локальному списку, закрытие — только для процессов, запущенных этой сессией, после подтверждения. Удалённых кнопок запуска и завершения произвольных процессов нет.'),E('pre',{class:'result'},'station-local apps -catalog apps.json\nlist\nopen editor\nclose editor')));
+views.applications = async () => {
+  if (!admin()) return empty('Требуются права администратора');
+  const currentRender = seq;
+  const agents = await api('/agents/');
+  const active = () => admin() && page === 'applications' && seq === currentRender;
+  if (!active()) return empty('');
+  agents.sort((a, b) => a.hostname.localeCompare(b.hostname, 'ru'));
+  const station = E('select', {'aria-label': 'Рабочая станция'},
+    E('option', {value: ''}, 'Выберите станцию'),
+    agents.map(a => E('option', {value: a.id}, a.hostname + (a.status === 'online' ? '' : ' · не в сети'))));
+  const managed = E('div');
+  const inventory = E('div');
+  const status = E('p', {class: 'file-status', role: 'status'});
+  const search = E('input', {type: 'search', placeholder: 'Найти установленную программу', 'aria-label': 'Поиск по установленным программам'});
+  const installed = E('ul', {class: 'installed-apps'});
+  const refresh = button('Обновить списки', load);
+  let apps = [], items = [], changing = false, generation = 0;
+
+  const selected = () => agents.find(a => a.id === station.value);
+  const endpoint = (id, suffix) => '/agents/' + encodeURIComponent(id) + suffix;
+  function setStatus(message = '', error = false) {
+    status.textContent = message;
+    status.classList.toggle('error', error);
+  }
+  function showApps() {
+    managed.replaceChildren(apps.length ? E('ul', {class: 'managed-apps'},
+      apps.map(app => E('li', {},
+        E('strong', {}, app.name),
+        E('span', {class: 'file-access-badge' + (app.running ? ' granted' : '')},
+          app.running ? 'Запущена через Station' : 'Можно запустить'),
+        E('button', {type: 'button', class: app.running ? 'danger' : 'primary', disabled: changing,
+          'aria-label': (app.running ? 'Закрыть ' : 'Запустить ') + app.name,
+          on: {click: () => changeApp(app)}}, app.running ? 'Закрыть' : 'Запустить')
+      ))) : empty('На станции нет разрешённых программ.'));
+  }
+  function showInventory() {
+    const term = search.value.trim().toLocaleLowerCase('ru');
+    const matches = items.filter(name => name.toLocaleLowerCase('ru').includes(term));
+    installed.replaceChildren(...matches.map(name => E('li', {}, name)));
+    if (!matches.length) installed.append(E('li', {class: 'muted'}, term ? 'Совпадений нет.' : 'Список пока пуст.'));
+  }
+  async function load() {
+    const token = ++generation;
+    const agent = selected();
+    const current = () => active() && token === generation;
+    apps = [];
+    items = [];
+    search.value = '';
+    setStatus();
+    if (!agent) {
+      managed.replaceChildren(empty('Выберите станцию, чтобы увидеть доступные действия.'));
+      inventory.replaceChildren(empty('Выберите станцию, чтобы открыть список программ.'));
+      return;
+    }
+    inventory.replaceChildren(empty('Загружаем список…'));
+    const controlAvailable = agent.os_info?.os === 'windows' && agent.status === 'online' && agent.protocol_version >= 2;
+    managed.replaceChildren(empty(controlAvailable ? 'Проверяем разрешённые программы…'
+      : agent.os_info?.os !== 'windows' ? 'Запуск и закрытие доступны на Windows.'
+      : 'Для управления нужна станция в сети с актуальным агентом.'));
+    await Promise.all([
+      (async () => {
+        if (!controlAvailable) return;
+        try {
+          const result = await api(endpoint(agent.id, '/apps/list'), 'POST', {});
+          if (!current()) return;
+          apps = result.apps;
+          showApps();
+        } catch (error) {
+          if (current()) managed.replaceChildren(empty(error.code === 'disabled'
+            ? 'На станции нужно настроить список разрешённых программ (RMM_APP_CATALOG).'
+            : error.message));
+        }
+      })(),
+      (async () => {
+        try {
+          const inv = await api(endpoint(agent.id, '/inventory'));
+          if (!current()) return;
+          items = Array.isArray(inv?.result?.items) ? inv.result.items.map(String) : [];
+          showInventory();
+          inventory.replaceChildren(toolbar(
+            E('small', {}, inv?.at ? 'Список от ' + date(inv.at) : 'Инвентаризация ещё не проводилась'),
+            button('Запросить инвентаризацию', () => jobForm([agent.id], [], 'inventory_summary'))
+          ), search, installed);
+        } catch (error) {
+          if (current()) inventory.replaceChildren(empty(error.message));
+        }
+      })()
+    ]);
+  }
+  async function changeApp(app) {
+    if (changing || !active()) return;
+    const id = station.value;
+    const action = app.running ? 'close' : 'start';
+    changing = station.disabled = refresh.disabled = true;
+    showApps();
+    setStatus('Запрос отправлен. Подтвердите действие с «' + app.name + '» на рабочей станции.');
+    try {
+      const result = await api(endpoint(id, '/apps/' + action), 'POST', {id: app.id});
+      if (!active()) return;
+      apps = result.apps;
+      const updated = apps.find(item => item.id === app.id);
+      setStatus(action === 'close' ? 'Программа закрыта.' : updated?.running
+        ? 'Программа запущена.' : 'Станция выполнила запуск. Отслеживаемый процесс уже завершился.');
+    } catch (error) {
+      if (!active()) return;
+      if (error.code === 'app_running' || error.code === 'app_stopped') {
+        try {
+          const result = await api(endpoint(id, '/apps/list'), 'POST', {});
+          if (active()) apps = result.apps;
+        } catch {}
+      }
+      if (active()) setStatus(error.message, true);
+    } finally {
+      changing = station.disabled = refresh.disabled = false;
+      if (active()) showApps();
+    }
+  }
+
+  search.addEventListener('input', showInventory);
+  station.addEventListener('change', load);
+  load();
+  return E('div', {class: 'file-manager'}, E('section', {class: 'file-settings'},
+    E('h2', {}, 'Станция'), E('label', {}, 'Рабочая станция', station), refresh),
+    E('div', {}, panel('Запуск и закрытие',
+      E('p', {class: 'app-help muted'}, 'Пользователь подтверждает каждое действие на станции. Закрыть можно программу, запущенную через Station.'),
+      status, managed), panel('Установленные программы', inventory)));
 };
 start();

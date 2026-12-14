@@ -15,6 +15,8 @@ const consentCooldown = 30 * time.Second
 // A grant belongs to one requester and one explicitly approved folder.
 // A different folder always requires new consent. Writes require a separate prompt.
 type Consent struct {
+	appPaths              map[string]string
+	runningApps           map[string]appProcess
 	root, server          string
 	ask                   func(context.Context, string) bool
 	diskRoot              func(string) string
@@ -54,6 +56,9 @@ func (c *Consent) Execute(ctx context.Context, q Request) Result {
 	if c.ask == nil {
 		r.Error = "disabled"
 		return r
+	}
+	if q.IsApp() {
+		return c.executeApp(ctx, q)
 	}
 	if q.Drive != "" {
 		return c.executeDisk(ctx, q)

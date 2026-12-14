@@ -49,6 +49,7 @@ type Entry struct {
 	Modified  time.Time `json:"modified"`
 }
 type Result struct {
+	Apps          *[]App  `json:"apps,omitempty"`
 	ID            string  `json:"id"`
 	RootName      string  `json:"root_name,omitempty"`
 	Entries       []Entry `json:"entries,omitempty"`
@@ -155,6 +156,15 @@ func ValidFolder(folder string) bool {
 }
 
 func (r Request) Validate() error {
+	if r.IsApp() {
+		if r.Drive != "" || r.Folder != "" || r.Path != "" || r.Authorize || r.Offset != 0 || r.Text != "" || r.Content != nil {
+			return ErrInvalid
+		}
+		if r.Op == "app_list" && r.Name == "" || r.Op != "app_list" && validAppID(r.Name) {
+			return nil
+		}
+		return ErrInvalid
+	}
 	if r.Drive != "" {
 		return r.validateDisk()
 	}
@@ -213,15 +223,21 @@ func (r Result) validFor(q Request) bool {
 		return false
 	}
 	if r.Error != "" {
-		if r.RootName != "" || len(r.Entries) != 0 || r.Stored || r.Truncated || r.UploadAllowed || r.DiskAccess || r.Content != nil || r.Deleted {
+		if r.Apps != nil || r.RootName != "" || len(r.Entries) != 0 || r.Stored || r.Truncated || r.UploadAllowed || r.DiskAccess || r.Content != nil || r.Deleted {
 			return false
 		}
 		switch r.Error {
-		case "unavailable", "disabled", "exists", "expired", "invalid", "denied", "consent_timeout", "scope_expired", "folder_unavailable", "cooldown", "dialog_unavailable", "too_large":
+		case "unavailable", "disabled", "exists", "expired", "invalid", "denied", "consent_timeout", "scope_expired", "folder_unavailable", "cooldown", "dialog_unavailable", "too_large", "app_missing", "app_running", "app_stopped":
 			return true
 		default:
 			return false
 		}
+	}
+	if q.IsApp() {
+		return r.validApps(q)
+	}
+	if r.Apps != nil {
+		return false
 	}
 	if q.Op != "list" && q.Op != "disk_list" {
 		if r.RootName != "" || len(r.Entries) != 0 || r.Truncated || r.UploadAllowed || r.DiskAccess {
