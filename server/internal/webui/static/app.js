@@ -489,7 +489,7 @@ views.applications = async () => {
         E('button', {type: 'button', class: app.running ? 'danger' : 'primary', disabled: changing,
           'aria-label': (app.running ? 'Закрыть ' : 'Запустить ') + app.name,
           on: {click: () => changeApp(app)}}, app.running ? 'Закрыть' : 'Запустить')
-      ))) : empty('На станции нет разрешённых программ.'));
+      ))) : empty('На станции не найдено программ, доступных для запуска.'));
   }
   function showInventory() {
     const term = search.value.trim().toLocaleLowerCase('ru');
@@ -525,7 +525,7 @@ views.applications = async () => {
           showApps();
         } catch (error) {
           if (current()) managed.replaceChildren(empty(error.code === 'disabled'
-            ? 'На станции нужно настроить список разрешённых программ (RMM_APP_CATALOG).'
+            ? 'Обновите Windows-агент для автоматического поиска программ. Если на станции задан ручной список, проверьте его настройки.'
             : error.message));
         }
       })(),

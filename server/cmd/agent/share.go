@@ -16,7 +16,7 @@ func (c *client) runShare(ctx context.Context) {
 	if e == nil {
 		root = filepath.Join(home, "StationShare")
 	}
-	execute := shareExecutor(root, c.base)
+	execute := shareExecutor(ctx, root, c.base)
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 	for {

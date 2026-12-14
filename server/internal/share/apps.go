@@ -27,6 +27,8 @@ type appProcess struct {
 
 var appID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
 
+const maxAppEntries = 1000
+
 func validAppID(id string) bool { return appID.MatchString(id) }
 
 func (r Request) IsApp() bool {
@@ -34,7 +36,7 @@ func (r Request) IsApp() bool {
 }
 
 func (r Result) validApps(q Request) bool {
-	if r.Apps == nil || *r.Apps == nil || len(*r.Apps) > 100 || r.RootName != "" || len(r.Entries) != 0 ||
+	if r.Apps == nil || *r.Apps == nil || len(*r.Apps) > maxAppEntries || r.RootName != "" || len(r.Entries) != 0 ||
 		r.Stored || r.Truncated || r.UploadAllowed || r.DiskAccess || r.Content != nil || r.Deleted {
 		return false
 	}
@@ -48,16 +50,20 @@ func (r Result) validApps(q Request) bool {
 	return q.Op == "app_list" || seen[q.Name]
 }
 
+func localAppPath(path string) bool {
+	volume := filepath.VolumeName(path)
+	return validDiskName(filepath.Base(path)) && filepath.IsAbs(path) &&
+		len(volume) == 2 && volume[1] == ':' && !strings.Contains(path[2:], ":") &&
+		strings.EqualFold(filepath.Ext(path), ".exe") && fixedDiskRoot(strings.ToUpper(volume[:1])) != ""
+}
+
 // ConfigureApps is called locally once, before polling starts.
 func (c *Consent) ConfigureApps(catalog map[string]string) {
 	c.appPaths = make(map[string]string, len(catalog))
 	c.runningApps = make(map[string]appProcess)
 	for id, path := range catalog {
 		path = filepath.Clean(path)
-		volume := filepath.VolumeName(path)
-		if validAppID(id) && validDiskName(filepath.Base(path)) && filepath.IsAbs(path) &&
-			len(volume) == 2 && volume[1] == ':' && !strings.Contains(path[2:], ":") &&
-			strings.EqualFold(filepath.Ext(path), ".exe") && fixedDiskRoot(strings.ToUpper(volume[:1])) != "" {
+		if validAppID(id) && localAppPath(path) {
 			c.appPaths[id] = path
 		}
 	}
@@ -77,13 +83,19 @@ func (c *Consent) appList() *[]App {
 		}
 		apps = append(apps, App{ID: id, Name: filepath.Base(path), Running: running})
 	}
-	sort.Slice(apps, func(i, j int) bool { return apps[i].ID < apps[j].ID })
+	sort.Slice(apps, func(i, j int) bool {
+		x, y := strings.ToLower(apps[i].Name), strings.ToLower(apps[j].Name)
+		if x == y {
+			return apps[i].ID < apps[j].ID
+		}
+		return x < y
+	})
 	return &apps
 }
 
 func (c *Consent) executeApp(ctx context.Context, q Request) Result {
 	r := Result{ID: q.ID}
-	if len(c.appPaths) == 0 {
+	if c.appPaths == nil {
 		r.Error = "disabled"
 		return r
 	}
@@ -119,7 +131,8 @@ func (c *Consent) executeApp(ctx context.Context, q Request) Result {
 		return r
 	}
 	if q.Op == "app_start" {
-		if !directory(filepath.Dir(path)) || !ordinary(path) {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil || !strings.EqualFold(resolved, path) || !directory(filepath.Dir(path)) || !ordinary(path) {
 			r.Error = "unavailable"
 			return r
 		}

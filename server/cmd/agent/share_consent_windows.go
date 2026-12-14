@@ -45,7 +45,7 @@ func nativeShareDialog[T any](ctx context.Context, busy chan struct{}, fn func()
 	}
 }
 
-func shareExecutor(root, server string) func(context.Context, share.Request) share.Result {
+func shareExecutor(ctx context.Context, root, server string) func(context.Context, share.Request) share.Result {
 	busy := make(chan struct{}, 1)
 	ask := func(ctx context.Context, text string) bool {
 		return nativeShareDialog(ctx, busy, func() bool {
@@ -71,6 +71,8 @@ func shareExecutor(root, server string) func(context.Context, share.Request) sha
 		} else {
 			consent.ConfigureApps(catalog)
 		}
+	} else {
+		consent.ConfigureApps(share.DiscoverApps(ctx))
 	}
 	return consent.Execute
 }

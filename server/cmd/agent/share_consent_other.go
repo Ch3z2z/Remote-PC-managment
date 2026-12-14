@@ -10,7 +10,7 @@ import (
 )
 
 // Non-Windows agents have no native dialog. Retain the explicit local opt-in.
-func shareExecutor(root, _ string) func(context.Context, share.Request) share.Result {
+func shareExecutor(_ context.Context, root, _ string) func(context.Context, share.Request) share.Result {
 	return func(ctx context.Context, q share.Request) share.Result {
 		if q.IsApp() {
 			return share.Result{ID: q.ID, Error: "disabled"}
