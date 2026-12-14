@@ -482,6 +482,7 @@ func (a API) ws(w http.ResponseWriter, r *http.Request) {
 		slog.Warn("agent websocket closed", "stage", "auth_reply")
 		return
 	}
+	conn.SetReadLimit(share.MaxUploadEnvelope)
 	_ = conn.SetReadDeadline(time.Now().Add(a.Config.Heartbeat + 5*time.Second))
 	done := make(chan struct{})
 	defer close(done)
@@ -499,6 +500,9 @@ func (a API) ws(w http.ResponseWriter, r *http.Request) {
 		}
 		if conn.ReadJSON(&msg) != nil {
 			slog.Debug("agent websocket closed", "stage", "read_message")
+			return
+		}
+		if msg.Type != "v2_request" && len(msg.Payload) > 256<<10 {
 			return
 		}
 		ok, e := a.Auth.Limit(ctx, "ws-msg:"+x.ID, int64(a.Config.AgentRate), time.Minute)

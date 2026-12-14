@@ -199,18 +199,222 @@ dialog:has(.enrollment) .dialog-head button {
   }
 }
 
-/* Single-panel shared directory browser. */
-.file-manager{min-width:0}
-.file-toolbar{display:flex;align-items:center;gap:12px;margin-bottom:12px}
-.file-toolbar select{max-width:440px}
-.file-path{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;padding:10px 12px;background:var(--bg);border:1px solid var(--line);border-radius:8px;overflow-wrap:anywhere}
-.file-area{min-height:240px;border:1px solid var(--line);border-radius:8px;transition:border-color .15s,background .15s;overflow:hidden}
-.file-area.can-drop{border-style:dashed}
-.file-area.drag-over{border-color:var(--accent);background:#193a40;outline:2px solid var(--accent)}
-.file-body{min-height:240px;max-height:65vh;overflow:auto;padding:6px 12px}
-.file-body td:first-child{max-width:340px}
-.file-body small{display:block;padding:8px 0}
-.file-hint,.file-status{font-size:12px;margin-top:8px}
-.file-status:empty{display:none}
-aside nav{overflow-y:auto;min-height:0}
-@media(max-width:700px){aside nav{overflow-y:visible}.file-toolbar{flex-wrap:wrap}.file-toolbar select{max-width:none}.file-body td:first-child{max-width:180px}}
+/* The console uses a dark navigation rail and a light working surface. */
+:root {
+  color-scheme: light;
+  --bg: #edf2f8;
+  --side: #14243b;
+  --panel: #fff;
+  --panel2: #f5f8fc;
+  --line: #d3deec;
+  --text: #172941;
+  --muted: #4c627d;
+  --accent: #2058ba;
+  --blue: #2058ba;
+  --green: #116747;
+  --red: #a92539;
+  --amber: #805517;
+  font-family: "Segoe UI", system-ui, sans-serif;
+}
+
+body { background: var(--bg); }
+aside {
+  --text: #f6f9ff;
+  --muted: #b7c8df;
+  --line: #38506e;
+  color: var(--text);
+  min-width: 0;
+  gap: 25px;
+  padding: 27px 16px 21px;
+}
+aside .brand { padding-inline: 8px; }
+.brand { font-family: "Bahnschrift", "Segoe UI", sans-serif; font-weight: 680; }
+.brand-mark { background: #d1e5ff; color: #174eab; border-radius: 9px; }
+aside nav { overflow: auto; min-height: 0; }
+aside nav a { padding: 10px 12px; }
+aside nav a span { color: #bed6ff; }
+aside nav a.active { background: #233e64; color: #fff; border-color: #40618d; }
+aside nav a:focus-visible, aside button:focus-visible { outline-color: #b8d7f0; }
+aside footer { padding-inline: 8px; }
+aside footer .quiet { justify-self: start; }
+aside #who { overflow-wrap: anywhere; }
+.workspace { padding-top: clamp(24px, 4vw, 46px); }
+header { margin-bottom: 24px; }
+h1, h2, h3 { font-family: "Bahnschrift", "Segoe UI", sans-serif; }
+h1 { font-size: clamp(27px, 3.2vw, 40px); font-weight: 650; line-height: 1.15; }
+button.primary { color: #fff; }
+button.primary:hover { background: #194993; }
+button:disabled { cursor: default; }
+button.danger:hover { background: #fff0f2; border-color: #c56472; }
+input, select { background: #fff; }
+tr:hover td { background: #f2f6fc; }
+.metric, .panel, .file-settings, .file-browser { box-shadow: 0 2px 6px #19314d0b; }
+#notice { background: #fff8e9; border-color: #dbc39f; }
+.login { background: radial-gradient(ellipse at 30% 20%, #cbdcf5 0, transparent 62%), var(--bg); }
+.login-card { box-shadow: 0 18px 65px #19314d24; }
+.login-card .brand { margin-bottom: 22px; }
+.login-card form { margin-top: 24px; }
+#login-error:empty { display: none; }
+
+dialog:has(.enrollment) { background: var(--panel); border-color: var(--line); }
+.enrollment-intro, .enrollment-option-face small, .enrollment-ticket dt { color: var(--muted); }
+.enrollment-platforms legend, .enrollment-option-face strong, .enrollment-ticket dd { color: var(--text); }
+.enrollment-option-face, .enrollment-ticket { background: var(--panel2); border-color: var(--line); }
+.enrollment-option input:checked + .enrollment-option-face { background: #e8f1ff; }
+.enrollment-icon { background: #d9e8fc; color: var(--accent); }
+.enrollment-icon.windows::before {
+  background: linear-gradient(90deg, transparent 6px, #d9e8fc 6px 7px, transparent 7px),
+    linear-gradient(transparent 6px, #d9e8fc 6px 7px, transparent 7px), currentColor;
+}
+.enrollment-ticket > div + div { border-color: var(--line); }
+
+.file-manager {
+  display: grid;
+  grid-template-columns: minmax(205px, 260px) minmax(0, 1fr);
+  align-items: start;
+  gap: 18px;
+}
+.file-settings, .file-browser {
+  min-width: 0;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+}
+.file-settings { display: grid; gap: 15px; padding: 20px; }
+.file-settings h2 { margin-bottom: 4px; }
+.file-settings label { font-weight: 600; }
+.file-settings select, .file-settings input { font-weight: 400; }
+#file-drive { max-width: 6rem; text-transform: uppercase; }
+.file-help { color: var(--muted); font-size: 13px; }
+.file-settings button { white-space: normal; }
+.file-browser { padding: 20px; min-height: 425px; }
+.file-browser-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+.file-access-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  background: var(--panel2);
+  color: var(--muted);
+  border-radius: 20px;
+  padding: 5px 10px;
+  font-size: 12px;
+}
+.file-access-badge::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.file-access-badge.granted { background: #e8f5ed; color: var(--green); }
+.file-placeholder {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  min-height: 280px;
+  padding: 24px 12px;
+  gap: 8px;
+  text-align: center;
+}
+.file-placeholder h3 { font-size: 19px; }
+.file-placeholder p { max-width: 44ch; color: var(--muted); }
+.file-disk-icon {
+  position: relative;
+  width: 60px;
+  height: 38px;
+  margin-bottom: 10px;
+  background: #dae9fa;
+  border: 2px solid #6f9bd0;
+  border-radius: 8px;
+  box-shadow: inset 0 -12px 0 #c6ddf7;
+}
+.file-disk-icon::after {
+  content: '';
+  position: absolute;
+  right: 8px;
+  bottom: 5px;
+  width: 5px;
+  height: 5px;
+  background: var(--accent);
+  border-radius: 50%;
+  box-shadow: -9px 0 0 #7b9cc9;
+}
+.file-crumbs, .file-actions, .file-pager, .file-row-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.file-crumbs {
+  margin: 15px 0 12px;
+  padding: 9px 12px;
+  background: var(--panel2);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  overflow-wrap: anywhere;
+}
+.file-crumbs button, .file-link { white-space: normal; }
+.file-actions { margin-bottom: 12px; }
+.file-actions input { max-width: 230px; flex: 1 1 160px; }
+.file-status {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #e9f2ff;
+  color: #224d89;
+}
+.file-status:empty { display: none; }
+.file-status.error { background: #fff0f2; color: var(--red); }
+.file-list .table-wrap { max-height: 62vh; }
+.file-list th { background: var(--panel); position: sticky; top: 0; }
+.file-list td:first-child { width: 45%; min-width: 160px; max-width: 420px; }
+.file-list td:last-child, .file-list th:last-child { padding-right: 0; }
+.file-name { display: inline-flex; gap: 9px; align-items: center; overflow-wrap: anywhere; white-space: normal; }
+.file-folder-icon, .file-document-icon {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 15px;
+  height: 12px;
+  border: 1px solid #6792c5;
+  background: #dbe8f9;
+  border-radius: 3px;
+  position: relative;
+}
+.file-folder-icon::before {
+  content: '';
+  position: absolute;
+  width: 7px;
+  height: 3px;
+  top: -3px;
+  left: -1px;
+  border-radius: 2px 2px 0 0;
+  background: #6792c5;
+}
+.file-document-icon { width: 11px; height: 14px; margin-inline: 2px; background: #f4f8fc; }
+.file-row-actions { flex-wrap: nowrap; }
+.file-row-actions button { padding: 5px 9px; }
+.file-pager { justify-content: space-between; padding-top: 13px; }
+.file-upload-hint { display: block; padding-top: 11px; }
+.file-browser.drag-over { outline: 2px dashed var(--accent); outline-offset: -6px; background: #f3f8ff; }
+
+@media (max-width: 1050px) {
+  .file-manager { grid-template-columns: minmax(0, 1fr); }
+  .file-settings { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; }
+  .file-settings h2, .file-help { grid-column: 1 / -1; }
+  .file-settings button { justify-self: start; }
+}
+@media (max-width: 700px) {
+  aside { padding: 12px; gap: 10px; }
+  aside .brand { padding-inline: 0; }
+  aside nav a { padding: 8px; }
+  aside footer { padding-inline: 0; }
+  aside footer button { padding-block: 4px; }
+  header { flex-direction: row; align-items: center; }
+  .workspace { padding: 18px 12px; }
+  .file-manager { gap: 12px; }
+  .file-settings, .file-browser { padding: 14px; }
+}
+@media (max-width: 560px) {
+  .file-list th:nth-child(3), .file-list td:nth-child(3) { display: none; }
+  .file-list td:first-child { min-width: 110px; }
+}
+@media (max-width: 425px) {
+  .file-settings { grid-template-columns: minmax(0, 1fr); }
+  .header-actions button { padding-inline: 8px; }
+  .header-actions .connection { font-size: 11px; }
+  .file-list .file-row-actions { flex-direction: column; align-items: stretch; gap: 5px; }
+}

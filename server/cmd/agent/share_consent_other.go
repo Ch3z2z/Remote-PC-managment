@@ -15,7 +15,7 @@ func shareExecutor(root, _ string) func(context.Context, share.Request) share.Re
 		if ctx.Err() != nil {
 			return share.Result{ID: q.ID, Error: "expired"}
 		}
-		if q.Folder != "" && q.Folder != "StationShare" {
+		if q.Drive != "" || q.Folder != "" && q.Folder != "StationShare" {
 			return share.Result{ID: q.ID, Error: "folder_unavailable"}
 		}
 		if root == "" || os.Getenv("RMM_SHARE_FILES") != "1" {

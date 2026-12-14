@@ -14,6 +14,13 @@ type pending struct {
 	done    chan Result
 }
 
+func transferBytes(q Request) int {
+	if q.Op == "disk_download" {
+		return MaxUploadBytes
+	}
+	return len(q.Content) + len(q.Text)
+}
+
 // Broker holds only short-lived, per-agent requests. Nothing is persisted or
 // broadcast; a request is delivered once, only to the authenticated station.
 type Broker struct {
@@ -42,6 +49,15 @@ func (b *Broker) Submit(ctx context.Context, agent string, q Request) (Result, e
 	if len(b.requests) >= MaxPending || b.requests[agent] != nil {
 		b.mu.Unlock()
 		return Result{}, ErrBusy
+	}
+	if total := transferBytes(q); total > 0 {
+		for _, existing := range b.requests {
+			total += transferBytes(existing.request)
+		}
+		if total > MaxPendingUploadBytes {
+			b.mu.Unlock()
+			return Result{}, ErrBusy
+		}
 	}
 	b.requests[agent] = p
 	b.mu.Unlock()

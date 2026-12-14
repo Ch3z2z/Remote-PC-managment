@@ -17,12 +17,13 @@ const consentCooldown = 30 * time.Second
 type Consent struct {
 	root, server          string
 	ask                   func(context.Context, string) bool
+	diskRoot              func(string) string
 	reader, selected      string
 	readUntil, nextPrompt time.Time
 }
 
 func NewConsent(root, server string, ask func(context.Context, string) bool) *Consent {
-	return &Consent{root: root, server: server, ask: ask}
+	return &Consent{root: root, server: server, ask: ask, diskRoot: fixedDiskRoot}
 }
 
 func ensureShare(root string) error {
@@ -50,7 +51,14 @@ func (c *Consent) Execute(ctx context.Context, q Request) Result {
 		r.Error = "expired"
 		return r
 	}
-	if c.root == "" || c.ask == nil {
+	if c.ask == nil {
+		r.Error = "disabled"
+		return r
+	}
+	if q.Drive != "" {
+		return c.executeDisk(ctx, q)
+	}
+	if c.root == "" {
 		r.Error = "disabled"
 		return r
 	}
@@ -73,20 +81,6 @@ func (c *Consent) Execute(ctx context.Context, q Request) Result {
 		return r
 	}
 	if q.Op != "list" || !grant {
-		if time.Now().Before(c.nextPrompt) {
-			r.Error = "cooldown"
-			return r
-		}
-		deadline := q.Expires.Add(-3 * time.Second)
-		if max := time.Now().Add(consentWait); max.Before(deadline) {
-			deadline = max
-		}
-		promptCtx, cancel := context.WithDeadline(ctx, deadline)
-		if promptCtx.Err() != nil {
-			cancel()
-			r.Error = "consent_timeout"
-			return r
-		}
 		var message string
 		if q.Op == "list" {
 			c.reader, c.selected = "", ""
@@ -96,20 +90,7 @@ func (c *Consent) Execute(ctx context.Context, q Request) Result {
 			content, _ := q.UploadContent()
 			message = fmt.Sprintf("Администратор Station (%s) хочет сохранить файл:\n%s\nРазмер: %d байт.\n\nРазрешить запись этого файла без перезаписи?\n\nОтветьте в течение 30 секунд.", c.server, filepath.Join(root, filepath.FromSlash(q.Path), q.Name), len(content))
 		}
-		allowed := c.ask(promptCtx, message)
-		expired := promptCtx.Err() != nil || !time.Now().Before(deadline)
-		cancel()
-		if !allowed || expired {
-			c.nextPrompt = time.Now().Add(consentCooldown)
-			if expired {
-				r.Error = "consent_timeout"
-			} else {
-				r.Error = "denied"
-			}
-			return r
-		}
-		if ctx.Err() != nil || !time.Now().Before(q.Expires) {
-			r.Error = "expired"
+		if r.Error = c.approve(ctx, q, message); r.Error != "" {
 			return r
 		}
 		if folder == "StationShare" {
@@ -141,4 +122,29 @@ func (c *Consent) Execute(ctx context.Context, q Request) Result {
 		r.RootName = folder
 	}
 	return r
+}
+
+func (c *Consent) approve(ctx context.Context, q Request, message string) string {
+	if time.Now().Before(c.nextPrompt) {
+		return "cooldown"
+	}
+	deadline := q.Expires.Add(-3 * time.Second)
+	if max := time.Now().Add(consentWait); max.Before(deadline) {
+		deadline = max
+	}
+	promptCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	if promptCtx.Err() != nil {
+		return "consent_timeout"
+	}
+	allowed := c.ask(promptCtx, message)
+	if promptCtx.Err() != nil || !time.Now().Before(deadline) {
+		c.nextPrompt = time.Now().Add(consentCooldown)
+		return "consent_timeout"
+	}
+	if !allowed {
+		c.nextPrompt = time.Now().Add(consentCooldown)
+		return "denied"
+	}
+	return ""
 }

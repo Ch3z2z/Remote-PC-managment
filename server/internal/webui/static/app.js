@@ -4,8 +4,25 @@ const pages=[['overview','◫','Обзор'],['agents','▣','Рабочие с�
 const pagePath = id => id === 'overview' ? '/' : '/' + id;
 const kinds={collect_telemetry:'Сбор телеметрии',health_check:'Проверка состояния',inventory_summary:'Инвентаризация ПО'}, states={online:'В сети',offline:'Не в сети',queued:'В очереди',leased:'Получено',running:'Выполняется',succeeded:'Успешно',failed:'Ошибка',timed_out:'Тайм-аут',cancelled:'Отменено'};let me=null, page='overview', source=null, seq=0, timer=null, filter='', statusFilter='', eventFeed=[], toastTimer;
 const date=x=>x?new Date(x).toLocaleString('ru-RU'):'—', short=x=>String(x||'').slice(0,8), pct=x=>Number.isFinite(x)?x.toFixed(1)+'%':'—', admin=()=>me?.role==='admin', operator=()=>['admin','operator'].includes(me?.role);
+const roleNames = {admin: 'Администратор', operator: 'Оператор', viewer: 'Наблюдатель'};
 function notify(msg){$('#toast').textContent=msg;$('#toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('#toast').hidden=true,5000)}
-async function apiResponse(path,method='GET',body,extra={}){const res=await fetch('/api/v1'+path,{method,headers:{'X-RMM-Browser':'1',...(body!==undefined?{'Content-Type':'application/json'}:{}),...extra},body:body===undefined?undefined:JSON.stringify(body),credentials:'same-origin'});if(!res.ok){let msg=await res.text();try{msg=JSON.parse(msg).error||msg}catch{}if(res.status===401&&path!=='/auth/login')showLogin();throw Object.assign(new Error(msg||`HTTP ${res.status}`),{status:res.status})}return res}
+async function apiResponse(path, method = 'GET', body, extra = {}) {
+  const res = await fetch('/api/v1' + path, {method, credentials: 'same-origin',
+    headers: {'X-RMM-Browser': '1', ...(body !== undefined ? {'Content-Type': 'application/json'} : {}), ...extra},
+    body: body === undefined ? undefined : JSON.stringify(body)});
+  if (!res.ok) {
+    let msg = await res.text();
+    let code;
+    try {
+      const error = JSON.parse(msg);
+      msg = error.error || msg;
+      code = error.code;
+    } catch {}
+    if (res.status === 401 && path !== '/auth/login') showLogin();
+    throw Object.assign(new Error(msg || `HTTP ${res.status}`), {status: res.status, code});
+  }
+  return res;
+}
 async function api(path,method='GET',body,extra={}){return (await apiResponse(path,method,body,extra)).json()}
 const button=(text,fn,cls='')=>E('button',{class:cls,type:'button',on:{click:async ev=>{const b=ev.currentTarget;b.disabled=true;try{await fn()}catch(e){notify(e.message)}finally{b.disabled=false}}}},text), badge=s=>E('span',{class:'badge '+s},states[s]||s), link=(s,fn)=>button(s,fn,'link'), empty=s=>E('div',{class:'empty'},s), panel=(title,...body)=>E('section',{class:'panel'},E('div',{class:'panel-head'},E('h2',{},title)),...body), toolbar=(...c)=>E('div',{class:'toolbar'},c), pre=x=>E('pre',{class:'result'},JSON.stringify(x,null,2)), metric=(label,value,detail,symbol)=>E('div',{class:'metric'},E('span',{class:'symbol'},symbol),E('small',{},label),E('div',{class:'value'},value),E('small',{},detail));
 function table(head,rows){return rows.length?E('div',{class:'table-wrap'},E('table',{},E('thead',{},E('tr',{},head.map(x=>E('th',{},x)))),E('tbody',{},rows.map(row=>E('tr',{},row.map(x=>E('td',{},x))))))):empty('Нет данных для отображения')}
@@ -15,7 +32,7 @@ function field(label,name,type='text',value='',opts={}){return E('label',{},labe
 function selectField(label,name,items){return E('label',{},label,E('select',{name},items.map(([v,t])=>E('option',{value:v},t))))}
 function form(fields,submit,text='Сохранить'){const f=E('form',{class:'stack'},fields,E('button',{class:'primary'},text));f.addEventListener('submit',async ev=>{ev.preventDefault();const b=f.querySelector('button.primary');b.disabled=true;try{await submit(new FormData(f));close();notify('Изменения сохранены');render()}catch(e){notify(e.message)}finally{b.disabled=false}});return f}
 function showLogin(){clearMaintenance();me=null;seq++;source?.close();source=null;clearTimeout(timer);timer=null;eventFeed=[];$('#shell').hidden=true;$('#login').hidden=false;document.title='Вход — Station';close()}
-async function start(){try{me=await api('/auth/me');$('#login').hidden=true;$('#shell').hidden=false;$('#who').replaceChildren(E('strong',{},me.username),E('div',{class:'muted'},me.role));buildNavigation();showLocation();connect()}catch(e){showLogin();if(e.status!==401)$('#login-error').textContent='Сервер недоступен: '+e.message}}
+async function start(){try{me=await api('/auth/me');$('#login').hidden=true;$('#shell').hidden=false;$('#who').replaceChildren(E('strong',{},me.username),E('div',{class:'muted'},roleNames[me.role]||me.role));buildNavigation();showLocation();connect()}catch(e){showLogin();if(e.status!==401)$('#login-error').textContent='Сервер недоступен: '+e.message}}
 $('#login-form').addEventListener('submit',async e=>{e.preventDefault();const f=new FormData(e.target);$('#login-error').textContent='';try{await api('/auth/login','POST',Object.fromEntries(f));e.target.reset();await start()}catch(e){$('#login-error').textContent=e.message}});
 $('#logout').addEventListener('click',async()=>{try{await api('/auth/logout','POST',{});showLogin()}catch(e){notify(e.message)}});$('#refresh').addEventListener('click',()=>render());
 function visiblePages() {
@@ -54,7 +71,7 @@ function showLocation() {
   }
   document.title = name + ' — Station';
   $('#page-title').textContent = name;
-  $('#crumb').textContent = name.toUpperCase();
+  $('#refresh').hidden = page === 'files';
   render();
 }
 
@@ -133,76 +150,311 @@ views.templates=async()=>{const t=await api('/templates');return E('div',{},tool
 views.alerts=async()=>{const a=await api('/alerts');return panel('История пороговых оповещений',table(['Станция','Метрика','Значение / порог','Время','Статус'],a.map(x=>[link(x.hostname,()=>agentDetails(x.agent_id)),x.metric.toUpperCase(),pct(x.value)+' / '+pct(x.threshold),date(x.created_at),x.acknowledged_at?'Принято '+date(x.acknowledged_at):operator()?button('Принять',async()=>{await api('/alerts/'+x.id+'/ack','POST',{});render()}):'Новое']))) };
 views.users=async()=>{const u=await api('/users');return E('div',{},toolbar(E('span',{class:'spacer'}),button('Добавить пользователя',()=>modal('Новый пользователь',form([field('Имя','username','text','',{required:true}),field('Пароль (14–72 символа ASCII)','password','password','',{required:true,minlength:14,maxlength:72}),selectField('Роль','role',[['viewer','Наблюдатель'],['operator','Оператор'],['admin','Администратор']])],f=>api('/users','POST',Object.fromEntries(f)))),'primary')),panel('Пользователи и роли',table(['Имя','Роль','Статус','Действия'],u.map(x=>[x.username,x.role,badge(x.active?'online':'offline'),x.active&&x.id!==me.id?button('Отключить',async()=>{if(confirm('Отключить пользователя?')){await api('/users/'+x.id,'DELETE');render()}},'danger'):null]))))};
 views.audit=async()=>{const a=await api('/audit');return panel('Последние 200 действий',table(['Время','Пользователь / агент','Действие','Объект'],a.map(x=>[date(x.created_at),x.username||short(x.actor),x.action,x.target])))};
-// No imported snapshots: each directory is requested live from the selected agent.
-let fileState={};
-function clearMaintenance(){fileState={};}
-function humanSize(n){if(n<1024)return n+' Б';if(n<1048576)return (n/1024).toFixed(1)+' КиБ';if(n<1073741824)return (n/1048576).toFixed(1)+' МиБ';return (n/1073741824).toFixed(1)+' ГиБ'}
-views.files=async()=>{
-  if(!admin())return empty('Требуются права администратора');
-  const actor=me.id,agents=await api('/agents/');
-  if(!admin()||me?.id!==actor||page!=='files')return empty('');
-  const state=fileState,view=Symbol('file-view');state.view=view;
-  const active=()=>admin()&&me?.id===actor&&page==='files'&&fileState===state&&state.view===view;
-  const station=E('select',{'aria-label':'Рабочая станция'},E('option',{value:''},'Выберите агента'),...agents.slice().sort((a,b)=>Number(b.status==='online')-Number(a.status==='online')||a.hostname.localeCompare(b.hostname)).map(a=>E('option',{value:a.id},a.hostname+' · '+(states[a.status]||a.status))));
-  const folders=[['StationShare','StationShare'],['Documents','Документы'],['Desktop','Рабочий стол'],['Downloads','Загрузки'],['Pictures','Изображения'],['Music','Музыка'],['Videos','Видео']];
-  const folder=E('select',{'aria-label':'Папка',disabled:true},E('option',{value:''},'Выберите папку'),...folders.map(([id,label])=>E('option',{value:id},label)));
-  const body=E('div',{class:'file-body'}),label=E('div',{class:'file-path','aria-label':'Текущий каталог'}),status=E('p',{class:'file-status muted',role:'status'});
-  const picker=E('input',{type:'file',accept:'.txt,.csv,.pdf,.png,.jpg,.jpeg',multiple:true,hidden:true,'aria-label':'Отправить файлы'});
-  const upload=E('button',{type:'button',class:'primary',hidden:true,on:{click:()=>picker.click()}},'Загрузить');
-  const area=E('div',{class:'file-area'},body),hint=E('p',{class:'file-hint muted',hidden:true},'Перетащите TXT, CSV, PDF, PNG или JPEG до 512 КиБ');
-  let generation=0,copying=false,ready=false,entries=[],truncated=false,uploadAllowed=false,rootName='Разрешённая папка';
-  function controls(){station.disabled=copying;folder.disabled=copying||!state.agent;upload.hidden=!ready||!uploadAllowed;upload.disabled=copying;picker.disabled=!ready||!uploadAllowed||copying;hint.hidden=!ready||!uploadAllowed;area.classList.toggle('can-drop',ready&&uploadAllowed&&!copying);}
-  function dest(){return (agents.find(a=>a.id===state.agent)?.hostname||'Станция')+' / '+rootName+(state.path?'/'+state.path:'');}
-  function navigateFolder(path){if(copying||!active())return;state.path=path;return refresh();}
-  function pathLabel(){
-    const parts=(state.path||'').split('/').filter(Boolean);
-    if(!state.agent||!state.folder){label.replaceChildren();label.hidden=true;return;}
-    label.hidden=false;
-    label.replaceChildren(link(rootName,()=>navigateFolder('')),...parts.flatMap((part,i)=>[E('span',{class:'muted','aria-hidden':'true'},'/'),link(part,()=>navigateFolder(parts.slice(0,i+1).join('/')))]));
+let fileState = {};
+function clearMaintenance() { fileState = {}; }
+
+function humanSize(bytes) {
+  const units = ['Б', 'КиБ', 'МиБ', 'ГиБ', 'ТиБ'];
+  let unit = 0;
+  while (bytes >= 1024 && unit < units.length - 1) {
+    bytes /= 1024;
+    unit++;
   }
-  function draw(){
-    pathLabel();controls();if(!ready)return;
-    const items=maintenanceData.filterEntries(entries,'','name');
-    const rows=items.map(e=>[e.directory?link('▸ '+e.name,()=>navigateFolder([state.path,e.name].filter(Boolean).join('/'))):E('span',{title:e.name},'▪ '+e.name),e.directory?'—':humanSize(e.size),date(e.modified)]);
-    if(state.path)rows.unshift([link('↰ ..',()=>navigateFolder(state.path.split('/').slice(0,-1).join('/'))),'','']);
-    body.replaceChildren(rows.length?table(['Имя','Размер','Изменён'],rows):empty('Папка пуста'),E('small',{},items.length+' записей'+(truncated?' · показаны первые 200 записей каталога':'')));
+  return new Intl.NumberFormat('ru', {maximumFractionDigits: unit ? 1 : 0}).format(bytes) + ' ' + units[unit];
+}
+
+views.files = async () => {
+  if (!admin()) return empty('Требуются права администратора');
+  const currentRender = seq;
+  const agents = await api('/agents/');
+  const state = fileState;
+  const active = () => admin() && page === 'files' && seq === currentRender && fileState === state;
+  if (!active()) return empty('');
+
+  const folders = [
+    ['StationShare', 'Папка обмена StationShare'], ['Documents', 'Документы'],
+    ['Desktop', 'Рабочий стол'], ['Downloads', 'Загрузки'], ['Pictures', 'Изображения'],
+    ['Music', 'Музыка'], ['Videos', 'Видео']
+  ];
+  const online = a => a?.status === 'online' && a.protocol_version >= 2;
+  const sorted = agents.slice().sort((a, b) => Number(online(b)) - Number(online(a)) || a.hostname.localeCompare(b.hostname, 'ru'));
+  const station = E('select', {id: 'file-station', 'aria-label': 'Рабочая станция'}, E('option', {value: ''}, 'Выберите станцию'),
+    sorted.map(a => E('option', {value: a.id, disabled: !online(a)}, a.hostname + (online(a) ? '' : ' · недоступна'))));
+  station.value = sorted.some(a => a.id === state.agent && online(a)) ? state.agent : '';
+  const selected = () => sorted.find(a => a.id === station.value);
+  const scope = E('select', {id: 'file-scope', 'aria-label': 'Что открыть'});
+  const drive = E('input', {id: 'file-drive', value: state.drive || 'C', maxlength: 1, autocomplete: 'off', spellcheck: 'false'});
+  const driveField = E('label', {for: 'file-drive'}, 'Буква диска', drive);
+  const accessText = E('p', {class: 'file-help'});
+  const accessBadge = E('span', {class: 'file-access-badge'});
+  const status = E('p', {class: 'file-status', role: 'status'});
+  const crumbs = E('nav', {class: 'file-crumbs', 'aria-label': 'Текущая папка'});
+  const listing = E('div', {class: 'file-list'});
+  const pager = E('div', {class: 'file-pager'});
+  const search = E('input', {type: 'search', placeholder: 'Найти по имени', 'aria-label': 'Поиск на текущей странице'});
+  const picker = E('input', {type: 'file', multiple: true, hidden: true, 'aria-label': 'Выбрать файлы для загрузки'});
+  const requestAccess = E('button', {class: 'primary', type: 'button', on: {click: () => load('', 0, true)}}, 'Запросить доступ');
+  const refresh = E('button', {type: 'button', on: {click: () => load(path, offset)}}, 'Обновить список');
+  const upload = E('button', {class: 'primary', type: 'button', on: {click: () => picker.click()}}, 'Загрузить файлы');
+  const uploadHint = E('small', {class: 'file-upload-hint'});
+  const actions = E('div', {class: 'file-actions'}, search, refresh, upload, picker);
+  const browser = E('section', {class: 'file-browser'}, E('div', {class: 'file-browser-head'},
+    E('h2', {}, 'Папки и файлы'), accessBadge), crumbs, actions, status, listing, pager, uploadHint);
+  const disk = () => scope.value === 'disk';
+  const displayRoot = () => disk() ? drive.value + ':' : folders.find(([id]) => id === scope.value)?.[1];
+  let path = '', offset = 0, busy = false, current = null;
+
+  function endpoint(op) {
+    return '/agents/' + encodeURIComponent(station.value) + '/share/' + op;
   }
-  async function refresh(){
-    if(copying||!active())return;const token=++generation,id=state.agent,scope=state.folder,path=state.path||'';
-    ready=false;uploadAllowed=false;entries=[];pathLabel();controls();
-    if(!id){body.replaceChildren(empty(agents.length?'Выберите агента':'Нет зарегистрированных станций'));status.textContent='';return;}
-    if(!scope){body.replaceChildren(empty('Выберите папку для запроса доступа'));status.textContent='';return;}
-    body.replaceChildren(empty('Загрузка каталога… Если потребуется, подтвердите доступ в окне на рабочей станции.'));status.textContent='';
-    try{
-      const data=await api('/agents/'+encodeURIComponent(id)+'/share/list','POST',{folder:scope,path});
-      if(!active()||token!==generation)return;
-      rootName=maintenanceData.validDropName(data.root_name)?data.root_name:'StationShare';entries=maintenanceData.liveEntries(data.entries||[]);truncated=!!data.truncated;uploadAllowed=data.upload_allowed===true;ready=true;
-      status.textContent=uploadAllowed?'':'Только просмотр · загрузка разрешена только в StationShare';draw();
-    }catch(e){if(!active()||token!==generation)return;body.replaceChildren(empty(e.message));status.textContent='';controls();}
+  function payload(target) {
+    return disk() ? {drive: drive.value, path: target} : {folder: scope.value, path: target};
   }
-  if(!agents.some(a=>a.id===state.agent)){state.agent='';state.folder='';state.path='';}
-  station.value=state.agent||'';
-  if(!folders.some(([id])=>id===state.folder))state.folder='';
-  folder.value=state.folder||'';
-  station.addEventListener('change',()=>{if(copying)return;state.agent=station.value;state.folder='';folder.value='';state.path='';rootName='Разрешённая папка';refresh()});
-  folder.addEventListener('change',()=>{if(copying)return;state.folder=folder.value;state.path='';rootName='Разрешённая папка';refresh()});
-  async function copyFiles(files){
-    if(!active()||!ready||!uploadAllowed||copying||!files.length)return;
-    if(files.length>5)throw Error('Не более пяти файлов за операцию');
-    const id=state.agent,scope=state.folder,path=state.path||'',destination=dest(),prepared=[];
-    for(const file of files){if(!maintenanceData.validUpload(file.name,file.size))throw Error('Разрешены TXT, CSV, PDF, PNG и JPEG до 512 КиБ: '+file.name);prepared.push(file);}
-    if(!active()||!ready||!uploadAllowed||copying||state.agent!==id||state.folder!==scope||(state.path||'')!==path)return;
-    if(!confirm('Отправить '+prepared.length+' файл(ов) в '+destination+'? Существующие файлы не будут заменены.'))return;
-    copying=true;controls();let done=0;
-    try{for(const file of prepared){if(!active())break;status.textContent='Ожидается подтверждение на станции: '+file.name;const bytes=new Uint8Array(await file.arrayBuffer());if(bytes.length!==file.size||!maintenanceData.validUpload(file.name,bytes.length))throw Error('Файл изменился или превышает лимит');const chunks=[];for(let i=0;i<bytes.length;i+=8192)chunks.push(String.fromCharCode(...bytes.subarray(i,i+8192)));if(!active())break;const result=await api('/agents/'+encodeURIComponent(id)+'/share/upload','POST',{folder:scope,path,name:file.name,content:btoa(chunks.join(''))});if(!result.stored)throw Error('Станция не подтвердила запись');done++;status.textContent='Отправлено: '+done+' / '+prepared.length;}if(active())notify('Станция подтвердила запись: '+done+' файл(ов)');}
-    catch(e){if(active())notify('Подтверждено: '+done+'. '+e.message)}finally{copying=false;if(active()){controls();await refresh()}}
+  function setStatus(message = '', error = false) {
+    status.textContent = message;
+    status.classList.toggle('error', error);
   }
-  area.addEventListener('dragover',e=>{e.preventDefault();const allowed=ready&&uploadAllowed&&!copying;if(e.dataTransfer)e.dataTransfer.dropEffect=allowed?'copy':'none';area.classList.toggle('drag-over',allowed)});
-  area.addEventListener('dragleave',e=>{if(!area.contains(e.relatedTarget))area.classList.remove('drag-over')});
-  area.addEventListener('drop',e=>{e.preventDefault();area.classList.remove('drag-over');copyFiles([...e.dataTransfer.files]).catch(x=>notify(x.message))});
-  picker.addEventListener('change',async()=>{try{await copyFiles([...picker.files])}catch(e){notify(e.message)}finally{picker.value=''}});
-  refresh();
-  return E('section',{class:'panel file-manager'},E('div',{class:'file-toolbar'},station,folder,upload,picker),label,area,hint,status);
+  function controls() {
+    station.disabled = busy;
+    scope.disabled = busy || !station.value;
+    drive.disabled = busy;
+    driveField.hidden = !disk();
+    requestAccess.disabled = busy || !station.value || disk() && !/^[A-Z]$/.test(drive.value);
+    actions.hidden = !current;
+    search.disabled = refresh.disabled = busy;
+    upload.disabled = busy;
+    upload.hidden = uploadHint.hidden = !current?.upload;
+    picker.accept = disk() ? '' : '.txt,.csv,.pdf,.png,.jpg,.jpeg';
+    uploadHint.textContent = disk()
+      ? 'Перетащите файлы сюда или нажмите «Загрузить файлы». До 2 МиБ на файл.'
+      : 'Перетащите сюда TXT, CSV, PDF, PNG или JPEG до 2 МиБ.';
+    accessBadge.textContent = current ? (disk() ? 'Доступ к диску открыт' : current.upload ? 'Просмотр и загрузка' : 'Только просмотр') : 'Доступ закрыт';
+    accessBadge.classList.toggle('granted', !!current);
+    requestAccess.textContent = current && disk() ? 'Запросить доступ заново' : 'Запросить доступ';
+    requestAccess.classList.toggle('primary', !current);
+    listing.setAttribute('aria-busy', String(busy));
+    for (const control of browser.querySelectorAll('button[data-file-action]')) {
+      control.disabled = busy || control.hasAttribute('data-file-unavailable');
+    }
+  }
+  function action(label, fn, className = '', unavailable) {
+    return E('button', {type: 'button', class: className, 'data-file-action': true,
+      'data-file-unavailable': unavailable, title: unavailable, on: {click: fn}}, label);
+  }
+  function placeholder(title, detail) {
+    return E('div', {class: 'file-placeholder'}, E('span', {class: 'file-disk-icon', 'aria-hidden': 'true'}),
+      E('h3', {}, title), E('p', {}, detail));
+  }
+  function draw() {
+    crumbs.hidden = !current;
+    pager.hidden = !current;
+    if (!current) {
+      listing.replaceChildren(station.value
+        ? placeholder('Запросите доступ', 'После подтверждения на рабочей станции здесь появятся папки и файлы.')
+        : placeholder('Выберите рабочую станцию', agents.some(online) ? 'Затем выберите, к чему нужен доступ.' : 'Сейчас нет станций с доступным агентом.'));
+      controls();
+      return;
+    }
+    const parts = path ? path.split('/') : [];
+    const levels = [displayRoot(), ...parts];
+    crumbs.replaceChildren(...levels.flatMap((name, i) => [
+      i ? E('span', {'aria-hidden': 'true'}, '›') : null,
+      i === parts.length ? E('strong', {'aria-current': 'location'}, name)
+        : action(name, () => load(parts.slice(0, i).join('/')), 'link')
+    ]).filter(Boolean));
+    const items = maintenanceData.filterEntries(current.entries, search.value, 'name');
+    const rows = items.map(entry => {
+      const fileName = E('span', {class: 'file-name'}, E('span', {class: entry.directory ? 'file-folder-icon' : 'file-document-icon', 'aria-hidden': 'true'}), entry.name);
+      return [
+        entry.directory ? action(fileName, () => load([...parts, entry.name].join('/')), 'link file-link') : fileName,
+        entry.directory ? '—' : humanSize(entry.size),
+        date(entry.modified),
+        current.disk && !entry.directory ? E('div', {class: 'file-row-actions'},
+          action('Скачать', () => transfer('download', entry), '', entry.size > 2 * 1024 * 1024 ? 'Файл превышает лимит 2 МиБ' : undefined),
+          action('Удалить', () => confirmDelete(entry), 'danger')) : ''
+      ];
+    });
+    listing.replaceChildren(rows.length ? table(['Имя', 'Размер', 'Изменён', 'Действия'], rows)
+      : placeholder(search.value ? 'Совпадений нет' : 'На этой странице нет файлов', search.value ? 'Измените запрос поиска.' : 'Здесь появятся доступные файлы и папки.'));
+    const pagination = offset || current.more ? E('div', {class: 'file-row-actions'},
+        offset ? action('Назад', () => load(path, offset - 200)) : null,
+        E('span', {}, 'Страница ' + (offset / 200 + 1)),
+        current.more ? action('Далее', () => load(path, offset + 200)) : null) : null;
+    pager.replaceChildren(E('small', {}, 'Объектов на странице: ' + items.length));
+    if (pagination) pager.append(pagination);
+    if (current.truncated && !current.disk) pager.append(E('small', {}, 'Показано до 200 объектов.'));
+    controls();
+  }
+  function errorMessage(error) {
+    if (error.code === 'scope_expired') {
+      current = null;
+      draw();
+    }
+    setStatus(error.message, true);
+  }
+  async function load(target, next = 0, authorize = false, success = '') {
+    if (!active() || busy || !station.value) return;
+    const diskScope = disk();
+    busy = true;
+    controls();
+    setStatus(authorize ? 'Запрос отправлен. Подтвердите доступ на рабочей станции.' : 'Открываем список файлов…');
+    try {
+      const input = payload(target);
+      if (diskScope) {
+        input.offset = next;
+        input.authorize = authorize;
+      }
+      const result = await api(endpoint('list'), 'POST', input);
+      if (!active()) return;
+      if (diskScope && result.disk_access !== true) throw Error('Для доступа к диску обновите агент на станции.');
+      const entries = maintenanceData.liveEntries(result.entries || [], diskScope);
+      if (path !== target || offset !== next) search.value = '';
+      path = target;
+      offset = next;
+      current = {entries, upload: result.upload_allowed === true, disk: diskScope,
+        more: diskScope && result.truncated, truncated: result.truncated};
+      setStatus(success);
+    } catch (error) {
+      if (active()) errorMessage(error);
+    } finally {
+      busy = false;
+      if (active()) draw();
+    }
+  }
+  function reset() {
+    current = null;
+    path = '';
+    offset = 0;
+    search.value = '';
+    state.agent = station.value;
+    state.scope = scope.value;
+    state.drive = drive.value;
+    accessText.textContent = disk()
+      ? 'Просмотр диска открывается на 5 минут. Скачивание, загрузка и удаление требуют отдельного подтверждения на станции.'
+      : scope.value === 'StationShare'
+        ? 'Откройте папку обмена, чтобы просмотреть список файлов и загрузить новые.'
+        : 'Откройте папку, чтобы просмотреть имена и свойства файлов.';
+    setStatus();
+    draw();
+  }
+  function updateScopes() {
+    const choices = selected()?.os_info?.os === 'windows' ? [...folders, ['disk', 'Весь диск']] : folders.slice(0, 1);
+    scope.replaceChildren(...choices.map(([value, name]) => E('option', {value}, name)));
+    scope.value = choices.some(([value]) => value === state.scope) ? state.scope : 'StationShare';
+    reset();
+  }
+  async function transfer(op, entry) {
+    if (!active() || busy || !current?.disk) return;
+    busy = true;
+    controls();
+    setStatus('Подтвердите действие с файлом «' + entry.name + '» на рабочей станции.');
+    let message = '';
+    try {
+      const input = {...payload(path), name: entry.name};
+      if (op === 'download') {
+        const response = await apiResponse(endpoint(op), 'POST', input);
+        const blob = await response.blob();
+        if (!active()) return;
+        const url = URL.createObjectURL(blob);
+        const anchor = E('a', {href: url, download: entry.name});
+        document.body.append(anchor);
+        anchor.click();
+        anchor.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        setStatus('Скачивание началось.');
+      } else {
+        const result = await api(endpoint(op), 'POST', input);
+        if (!result.deleted) throw Error('Станция не подтвердила удаление.');
+        message = 'Файл удалён.';
+      }
+    } catch (error) {
+      if (active()) errorMessage(error);
+    } finally {
+      busy = false;
+      if (active()) controls();
+    }
+    if (message && active()) await load(path, offset, false, message);
+  }
+  function confirmDelete(entry) {
+    modal('Удалить файл?', E('div', {class: 'stack'},
+      E('p', {}, 'Файл «' + entry.name + '» будет удалён с диска без перемещения в корзину.'),
+      E('div', {class: 'actions'}, button('Отмена', close), button('Запросить удаление', () => {
+        close();
+        return transfer('delete', entry);
+      }, 'danger'))));
+  }
+  async function copyFiles(files) {
+    if (!active() || busy || !current?.upload || !files.length) return;
+    if (files.length > 5) {
+      setStatus('Выберите до пяти файлов за раз.', true);
+      return;
+    }
+    const diskScope = disk();
+    const invalid = files.find(file => !maintenanceData.validUpload(file.name, file.size, diskScope));
+    if (invalid) {
+      setStatus('Проверьте имя, формат и размер файла «' + invalid.name + '».', true);
+      return;
+    }
+    let done = 0;
+    let error = null;
+    busy = true;
+    controls();
+    try {
+      for (const file of files) {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (!active()) return;
+        if (bytes.length !== file.size) throw Error('Файл изменился после выбора.');
+        const chunks = [];
+        for (let i = 0; i < bytes.length; i += 8192) chunks.push(String.fromCharCode(...bytes.subarray(i, i + 8192)));
+        setStatus('Подтвердите загрузку файла «' + file.name + '» на рабочей станции.');
+        const result = await api(endpoint('upload'), 'POST', {...payload(path), name: file.name, content: btoa(chunks.join(''))});
+        if (!result.stored) throw Error('Станция не подтвердила запись.');
+        done++;
+      }
+    } catch (failure) {
+      error = failure;
+    } finally {
+      busy = false;
+      if (active()) controls();
+    }
+    if (!active()) return;
+    if (done && error?.code !== 'scope_expired') await load(path, offset, false, 'Файлов загружено: ' + done);
+    if (error && active()) {
+      if (done) error.message = 'Файлов загружено: ' + done + '. ' + error.message;
+      errorMessage(error);
+    }
+  }
+
+  station.addEventListener('change', updateScopes);
+  scope.addEventListener('change', reset);
+  drive.addEventListener('input', () => {
+    drive.value = drive.value.toUpperCase();
+    reset();
+  });
+  search.addEventListener('input', draw);
+  picker.addEventListener('change', async () => {
+    const files = [...picker.files];
+    picker.value = '';
+    await copyFiles(files);
+  });
+  browser.addEventListener('dragover', event => {
+    event.preventDefault();
+    const allowed = !!current?.upload && !busy;
+    event.dataTransfer.dropEffect = allowed ? 'copy' : 'none';
+    browser.classList.toggle('drag-over', allowed);
+  });
+  browser.addEventListener('dragleave', event => {
+    if (!browser.contains(event.relatedTarget)) browser.classList.remove('drag-over');
+  });
+  browser.addEventListener('drop', event => {
+    event.preventDefault();
+    browser.classList.remove('drag-over');
+    void copyFiles([...event.dataTransfer.files]);
+  });
+  updateScopes();
+  return E('div', {class: 'file-manager'}, E('section', {class: 'file-settings'},
+    E('h2', {}, 'Доступ к файлам'), E('label', {for: 'file-station'}, 'Рабочая станция', station),
+    E('label', {for: 'file-scope'}, 'Что открыть', scope), driveField, accessText, requestAccess), browser);
 };
 views.applications=async()=>{
   if(!admin())return empty('Требуются права администратора');

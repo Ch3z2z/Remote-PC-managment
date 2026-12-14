@@ -4,20 +4,24 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"rmm.local/server/internal/auth"
 	"rmm.local/server/internal/share"
 )
 
 func (a API) shareRoutes(m *http.ServeMux) {
-	for _, op := range []string{"list", "upload"} {
+	for _, op := range []string{"list", "upload", "download", "delete"} {
 		m.HandleFunc("POST /api/v1/agents/{id}/share/"+op, a.user("admin", func(w http.ResponseWriter, r *http.Request, c *auth.Claims) {
 			var input struct {
-				Folder  string `json:"folder"`
-				Path    string `json:"path"`
-				Name    string `json:"name"`
-				Text    string `json:"text"`
-				Content []byte `json:"content"`
+				Folder    string `json:"folder"`
+				Drive     string `json:"drive"`
+				Authorize bool   `json:"authorize"`
+				Offset    int    `json:"offset"`
+				Path      string `json:"path"`
+				Name      string `json:"name"`
+				Text      string `json:"text"`
+				Content   []byte `json:"content"`
 			}
 			if op == "upload" {
 				r.Body = http.MaxBytesReader(w, r.Body, share.MaxUploadEnvelope)
@@ -29,9 +33,21 @@ func (a API) shareRoutes(m *http.ServeMux) {
 			} else if !decode(w, r, &input) {
 				return
 			}
-			q := share.Request{Requester: c.Subject, Op: op, Folder: input.Folder, Path: input.Path, Name: input.Name, Text: input.Text, Content: input.Content}
+			q := share.Request{
+				Requester: c.Subject, Op: op, Folder: input.Folder,
+				Drive: input.Drive, Authorize: input.Authorize, Offset: input.Offset,
+				Path: input.Path, Name: input.Name, Text: input.Text, Content: input.Content,
+			}
+			if q.Drive != "" {
+				q.Requester += "/" + c.ID
+				q.Op = "disk_" + op
+			}
 			if q.Validate() != nil {
-				write(w, 400, map[string]string{"error": "Недопустимый путь или файл; поддерживаются TXT, CSV, PDF, PNG и JPEG до 512 КиБ"})
+				message := "Проверьте имя файла, путь и размер. Лимит передачи одного файла — 2 МиБ."
+				if op == "upload" && q.Drive == "" {
+					message = "В папку обмена можно загружать TXT, CSV, PDF, PNG и JPEG до 2 МиБ."
+				}
+				write(w, 400, map[string]string{"error": message})
 				return
 			}
 			ctx := r.Context()
@@ -47,7 +63,10 @@ func (a API) shareRoutes(m *http.ServeMux) {
 			}
 			// Record the authorized request before exposing it to the agent. Do not log contents.
 			target := id + "/" + q.Folder + "/" + q.Path
-			if op == "upload" {
+			if q.Drive != "" {
+				target = id + "/" + q.Drive + ":/" + q.Path
+			}
+			if q.Name != "" {
 				target += "/" + q.Name
 			}
 			if _, e = a.Auth.DB.Exec(ctx, `INSERT INTO audit_log(actor,action,target) VALUES($1,$2,$3)`, c.Subject, "share."+op+".requested", target); e != nil {
@@ -68,12 +87,33 @@ func (a API) shareRoutes(m *http.ServeMux) {
 				return
 			}
 			if v.Error != "" {
-				msg := map[string]string{"disabled": "Просмотр или загрузка не разрешены на станции (запись только в StationShare)", "unavailable": "Каталог недоступен", "exists": "Файл уже существует", "expired": "Время запроса истекло", "invalid": "Недопустимый запрос", "denied": "Пользователь станции не разрешил доступ. Повторите запрос позже.", "consent_timeout": "Время подтверждения на станции истекло. Повторите запрос.", "scope_expired": "Разрешение на каталог истекло. Вернитесь к корню и подтвердите новый доступ.", "folder_unavailable": "Выбранная папка отсутствует или недоступна на станции (перенаправленные папки не поддерживаются). Выберите другую папку.", "cooldown": "После отказа или истечения срока подождите 30 секунд и повторите запрос.", "dialog_unavailable": "На станции уже открыто окно подтверждения. Закройте его и повторите запрос."}[v.Error]
-				write(w, 409, map[string]string{"error": msg})
+				msg := map[string]string{
+					"disabled":           "Доступ к файлам выключен на станции.",
+					"unavailable":        "Станция не может открыть выбранный объект. Проверьте путь и права доступа.",
+					"exists":             "Файл с таким именем уже существует.",
+					"expired":            "Время запроса истекло.",
+					"invalid":            "Станция не поддерживает этот запрос. Обновите агент.",
+					"denied":             "Пользователь станции отклонил запрос.",
+					"consent_timeout":    "Время подтверждения на станции истекло.",
+					"scope_expired":      "Доступ истёк. Запросите разрешение заново.",
+					"folder_unavailable": "Выбранная папка или локальный диск недоступны на станции.",
+					"cooldown":           "Подождите 30 секунд перед повторным запросом.",
+					"dialog_unavailable": "На станции уже открыто окно подтверждения.",
+					"too_large":          "Размер файла превышает 2 МиБ.",
+				}[v.Error]
+				write(w, 409, map[string]string{"error": msg, "code": v.Error})
 				return
 			}
 			if _, e = a.Auth.DB.Exec(ctx, `INSERT INTO audit_log(actor,action,target) VALUES($1,$2,$3)`, c.Subject, "share."+op+".completed", target); e != nil {
 				fail(w, e)
+				return
+			}
+			if op == "download" {
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": q.Name}))
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+				w.Header().Set("Cache-Control", "no-store")
+				_, _ = w.Write(*v.Content)
 				return
 			}
 			if v.Entries == nil {

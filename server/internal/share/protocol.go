@@ -1,6 +1,4 @@
-// Package share defines the opt-in, metadata-only StationShare protocol.
-// Uploads are limited to bounded document/image formats; there is no download,
-// command execution, overwrite, deletion, or arbitrary filesystem access.
+// Package share defines the station's locally approved file access protocol.
 package share
 
 import (
@@ -14,12 +12,13 @@ import (
 )
 
 const (
-	MaxEntries        = 200
-	MaxTextBytes      = 32 << 10 // legacy text field
-	MaxUploadBytes    = 512 << 10
-	MaxUploadEnvelope = 1 << 20
-	MaxPending        = 64
-	RequestTimeout    = 45 * time.Second
+	MaxEntries            = 200
+	MaxTextBytes          = 32 << 10 // legacy text field
+	MaxUploadBytes        = 2 << 20
+	MaxUploadEnvelope     = 4 << 20
+	MaxPendingUploadBytes = 16 << 20
+	MaxPending            = 64
+	RequestTimeout        = 45 * time.Second
 )
 
 var (
@@ -34,6 +33,9 @@ type Request struct {
 	Requester string    `json:"requester,omitempty"`
 	Op        string    `json:"op"`
 	Folder    string    `json:"folder,omitempty"`
+	Drive     string    `json:"drive,omitempty"`
+	Authorize bool      `json:"authorize,omitempty"`
+	Offset    int       `json:"offset,omitempty"`
 	Path      string    `json:"path"`
 	Name      string    `json:"name,omitempty"`
 	Text      string    `json:"text,omitempty"`
@@ -53,12 +55,19 @@ type Result struct {
 	Truncated     bool    `json:"truncated,omitempty"`
 	Stored        bool    `json:"stored,omitempty"`
 	UploadAllowed bool    `json:"upload_allowed,omitempty"`
+	DiskAccess    bool    `json:"disk_access,omitempty"`
+	Content       *[]byte `json:"content,omitempty"`
+	Deleted       bool    `json:"deleted,omitempty"`
 	Error         string  `json:"error,omitempty"`
 }
 
 // Keep the same conservative name rules on Windows and Linux.
 func ValidName(s string) bool {
-	if s == "" || len(s) > 120 || !utf8.ValidString(s) || strings.HasPrefix(s, ".") || strings.HasSuffix(s, ".") || strings.HasSuffix(s, " ") || strings.ContainsAny(s, `\\/:*?"<>|`) {
+	return len(s) <= 120 && !strings.HasPrefix(s, ".") && validDiskName(s)
+}
+
+func validDiskName(s string) bool {
+	if s == "" || len(s) > 1020 || !utf8.ValidString(s) || strings.HasSuffix(s, ".") || strings.HasSuffix(s, " ") || strings.ContainsAny(s, `\\/:*?"<>|`) {
 		return false
 	}
 	for _, r := range s {
@@ -146,7 +155,10 @@ func ValidFolder(folder string) bool {
 }
 
 func (r Request) Validate() error {
-	if !ValidFolder(r.Folder) || !ValidPath(r.Path) {
+	if r.Drive != "" {
+		return r.validateDisk()
+	}
+	if !ValidFolder(r.Folder) || !ValidPath(r.Path) || r.Authorize || r.Offset != 0 {
 		return ErrInvalid
 	}
 	switch r.Op {
@@ -166,23 +178,82 @@ func (r Request) Validate() error {
 	}
 	return nil
 }
+
+func (r Request) validateDisk() error {
+	if len(r.Drive) != 1 || r.Drive[0] < 'A' || r.Drive[0] > 'Z' || r.Folder != "" || r.Text != "" ||
+		len(r.Path) > 16384 || r.Offset < 0 || r.Offset > 10000000 || r.Offset%MaxEntries != 0 {
+		return ErrInvalid
+	}
+	if r.Path != "" {
+		for _, part := range strings.Split(r.Path, "/") {
+			if !validDiskName(part) {
+				return ErrInvalid
+			}
+		}
+	}
+	switch r.Op {
+	case "disk_list":
+		if r.Name == "" && r.Content == nil && (!r.Authorize || r.Path == "" && r.Offset == 0) {
+			return nil
+		}
+	case "disk_upload":
+		if validDiskName(r.Name) && !r.Authorize && r.Offset == 0 && r.Content != nil && len(r.Content) <= MaxUploadBytes {
+			return nil
+		}
+	case "disk_download", "disk_delete":
+		if validDiskName(r.Name) && !r.Authorize && r.Offset == 0 && r.Content == nil {
+			return nil
+		}
+	}
+	return ErrInvalid
+}
+
 func (r Result) validFor(q Request) bool {
-	if r.ID != q.ID || len(r.Entries) > MaxEntries || (r.RootName != "" && !ValidName(r.RootName)) {
+	if r.ID != q.ID || len(r.Entries) > MaxEntries {
 		return false
 	}
 	if r.Error != "" {
-		return r.RootName == "" && len(r.Entries) == 0 && !r.Stored && !r.Truncated && !r.UploadAllowed && (r.Error == "unavailable" || r.Error == "disabled" || r.Error == "exists" || r.Error == "expired" || r.Error == "invalid" || r.Error == "denied" || r.Error == "consent_timeout" || r.Error == "scope_expired" || r.Error == "folder_unavailable" || r.Error == "cooldown" || r.Error == "dialog_unavailable")
+		if r.RootName != "" || len(r.Entries) != 0 || r.Stored || r.Truncated || r.UploadAllowed || r.DiskAccess || r.Content != nil || r.Deleted {
+			return false
+		}
+		switch r.Error {
+		case "unavailable", "disabled", "exists", "expired", "invalid", "denied", "consent_timeout", "scope_expired", "folder_unavailable", "cooldown", "dialog_unavailable", "too_large":
+			return true
+		default:
+			return false
+		}
 	}
-	if q.Op == "upload" {
-		return r.RootName == "" && r.Stored && len(r.Entries) == 0 && !r.Truncated && !r.UploadAllowed
+	if q.Op != "list" && q.Op != "disk_list" {
+		if r.RootName != "" || len(r.Entries) != 0 || r.Truncated || r.UploadAllowed || r.DiskAccess {
+			return false
+		}
+		switch q.Op {
+		case "upload", "disk_upload":
+			return r.Stored && r.Content == nil && !r.Deleted
+		case "disk_download":
+			return q.Drive != "" && !r.Stored && r.Content != nil && *r.Content != nil && len(*r.Content) <= MaxUploadBytes && !r.Deleted
+		case "disk_delete":
+			return q.Drive != "" && !r.Stored && r.Content == nil && r.Deleted
+		default:
+			return false
+		}
 	}
-	if r.Stored {
+	if r.Stored || r.Deleted || r.Content != nil || r.DiskAccess != (q.Drive != "") {
+		return false
+	}
+	validName := ValidName
+	if q.Drive != "" {
+		validName = validDiskName
+		if r.RootName != q.Drive+":" || !r.UploadAllowed {
+			return false
+		}
+	} else if r.RootName != "" && !ValidName(r.RootName) {
 		return false
 	}
 	seen := map[string]bool{}
 	for _, e := range r.Entries {
 		key := e.Name
-		if !ValidName(e.Name) || e.Size < 0 || e.Modified.IsZero() || e.Directory && e.Size != 0 || seen[key] {
+		if !validName(e.Name) || e.Size < 0 || e.Modified.IsZero() || e.Directory && e.Size != 0 || seen[key] {
 			return false
 		}
 		seen[key] = true

@@ -12,6 +12,7 @@ data={'/auth/me':{'username':'admin','role':'admin','id':'admin'},'/overview':{'
 assets = {
     "/app.js": ("app.js", "application/javascript"),
     "/style.css": ("style.css", "text/css"),
+    "/maintenance-data.js": ("maintenance-data.js", "application/javascript"),
 }
 def serve(route):
     path = urlsplit(route.request.url).path
@@ -20,10 +21,33 @@ def serve(route):
 
 mock_api = """data => {
     window.mock = data;
+    window.shareRequests = [];
+    const diskFiles = [
+        {name: 'Фото', directory: true, size: 0, modified: '2026-12-13T14:30:00Z'},
+        {name: 'report.txt', directory: false, size: 7, modified: '2026-12-13T14:30:00Z'},
+    ];
     window.fetch = async (path, opt = {}) => {
         const key = path.split('?')[0].replace('/api/v1', '');
         if (opt.method === 'POST') {
             const body = JSON.parse(opt.body || '{}');
+            if (key.includes('/share/')) {
+                const op = key.split('/').at(-1);
+                shareRequests.push({op, ...body});
+                if (body.drive !== 'C') throw Error('unexpected disk');
+                if (op === 'list') return new Response(JSON.stringify({
+                    root_name: 'C:', entries: body.path ? [] : diskFiles,
+                    disk_access: true, upload_allowed: true,
+                }));
+                if (op === 'download') return new Response('example');
+                if (op === 'delete') {
+                    diskFiles.splice(diskFiles.findIndex(file => file.name === body.name), 1);
+                    return new Response(JSON.stringify({deleted: true}));
+                }
+                if (op === 'upload') {
+                    diskFiles.push({name: body.name, directory: false, size: atob(body.content).length, modified: '2026-12-13T14:30:00Z'});
+                    return new Response(JSON.stringify({stored: true}));
+                }
+            }
             if (key === '/groups') mock[key].push({id: 'new-group', name: body.name});
             if (key === '/jobs') {
                 if (!body.agent_ids.length || !opt.headers['Idempotency-Key']) throw Error('missing targets/key');
@@ -88,6 +112,32 @@ with sync_playwright() as pw:
     page.locator('a[href="/jobs"][aria-current="page"]').wait_for()
     page.goto("http://station.test/alerts")
     page.get_by_role("heading", name="Оповещения", exact=True).first.wait_for()
+
+    page.get_by_role("link", name="Файлы", exact=True).click()
+    page.get_by_label("Рабочая станция", exact=True).select_option(aid)
+    page.get_by_label("Что открыть").select_option("disk")
+    assert page.evaluate("shareRequests.length") == 0
+    page.get_by_role("button", name="Запросить доступ", exact=True).click()
+    page.get_by_text("Доступ к диску открыт").wait_for()
+    assert page.evaluate("shareRequests[0].authorize") is True
+    assert page.get_by_role("navigation", name="Текущая папка").inner_text() == "C:"
+    if os.environ.get("STATION_FILES_SCREENSHOT"):
+        page.screenshot(path=os.environ["STATION_FILES_SCREENSHOT"], full_page=True)
+    page.get_by_role("button", name="Фото", exact=True).click()
+    page.get_by_text("На этой странице нет файлов").wait_for()
+    page.get_by_role("button", name="C:", exact=True).click()
+    page.get_by_text("report.txt", exact=True).wait_for()
+    with page.expect_download() as download:
+        page.get_by_role("button", name="Скачать", exact=True).click()
+    assert download.value.suggested_filename == "report.txt"
+    page.get_by_role("button", name="Удалить", exact=True).click()
+    page.get_by_role("button", name="Запросить удаление", exact=True).click()
+    page.get_by_text("Файл удалён.", exact=True).wait_for()
+    assert page.get_by_text("report.txt", exact=True).count() == 0
+    page.locator("input[type=file]").set_input_files({"name": "example.bin", "mimeType": "application/octet-stream", "buffer": b"data"})
+    page.get_by_text("example.bin", exact=True).wait_for()
+    page.set_viewport_size({"width": 390, "height": 844})
+    assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
     assert not errors, errors
     browser.close()
-    print("Mocked browser test passed: section URLs, history, refresh and dashboard operations")
+    print("Mocked browser test passed: section navigation, disk approval, browsing, download, delete, upload and mobile layout")

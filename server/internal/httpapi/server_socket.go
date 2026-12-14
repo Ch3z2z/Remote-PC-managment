@@ -27,7 +27,7 @@ func (a API) wsV2(ctx context.Context, id string, raw json.RawMessage) socketRep
 		Data json.RawMessage `json:"data"`
 	}
 	var err error
-	if err = json.Unmarshal(raw, &request); err != nil {
+	if err = json.Unmarshal(raw, &request); err != nil || len(raw) > 256<<10 && request.Op != "share_result" {
 		reply.Error = "invalid request"
 		return reply
 	}

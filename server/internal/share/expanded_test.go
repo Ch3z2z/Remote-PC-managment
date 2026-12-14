@@ -117,3 +117,14 @@ func TestRequestedFolderConsent(t *testing.T) {
 		}
 	}
 }
+
+func TestPendingUploadBudget(t *testing.T) {
+	b := NewBroker()
+	for i := 0; i < MaxPendingUploadBytes/MaxUploadBytes; i++ {
+		b.requests[string(rune('a'+i))] = &pending{request: Request{Op: "upload", Content: make([]byte, MaxUploadBytes)}}
+	}
+	_, err := b.Submit(context.Background(), "other", Request{Op: "upload", Name: "small.txt", Content: []byte("x")})
+	if err != ErrBusy {
+		t.Fatalf("over-budget upload: %v", err)
+	}
+}

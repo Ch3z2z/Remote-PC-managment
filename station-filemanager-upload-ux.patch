@@ -1,0 +1,158 @@
+diff --git a/server/docs/LOCAL-MAINTENANCE.md b/server/docs/LOCAL-MAINTENANCE.md
+index 9bf22db..1710304 100644
+--- a/server/docs/LOCAL-MAINTENANCE.md
++++ b/server/docs/LOCAL-MAINTENANCE.md
+@@ -24,9 +24,9 @@ go build -o station-local.exe ./cmd/station-local
+ 
+ Не помещайте в StationShare секреты, личные данные, каталоги приложений или файлы, автоматически обрабатываемые сторонними программами. Папка и её родительские каталоги должны контролироваться доверенным локальным пользователем; не предоставляйте посторонним возможность изменять дерево параллельно с агентом. Проверка ссылок/reparse points не является полной защитой от состязательной подмены путей другими локальными процессами. Полный доступ к файловой системе не предоставляется.
+ 
+-В панели «Файлы» выберите агента и папку; при входе в папку и нажатии общей кнопки «Обновить» происходит новый запрос. Кликабельный путь позволяет вернуться в любой родительский каталог. При отдельном разрешении загрузки можно перетащить до пяти файлов TXT/CSV в UTF-8, PDF, PNG или JPEG размером до 512 КиБ каждый прямо в список файлов открытой разрешённой папки (или выбрать файлы кнопкой «Загрузить»). Не перезаписываются существующие файлы. Исполняемые файлы, архивы, скрипты, файлы свыше 512 КиБ, скачивание содержимого, удаление и запуск не поддерживаются. Тип данных проверяется на сервере и агенте; проверка сигнатуры формата не заменяет антивирус. Файлы автоматически не открываются. Обозреватель показывает до 200 записей в папке, без рекурсии; символические ссылки, специальные файлы и скрытые имена пропускаются. Если подтверждение записи потеряно, обновите каталог, прежде чем повторять загрузку; при ошибке записи возможен неполный новый файл. Отдельная локальная утилита `snapshot` остаётся доступной для офлайн-аудита, но панель её результат больше не импортирует.
++В панели «Файлы» выберите агента и папку; при входе в папку и нажатии общей кнопки «Обновить» происходит новый запрос. Кликабельный путь позволяет вернуться в любой родительский каталог. При отдельном разрешении загрузки можно перетащить до пяти файлов TXT/CSV в UTF-8, PDF, PNG или JPEG размером до 2 МиБ каждый прямо в список файлов открытой разрешённой папки (или выбрать файлы кнопкой «Загрузить»). Не перезаписываются существующие файлы. Исполняемые файлы, архивы, скрипты, файлы свыше 2 МиБ, скачивание содержимого, удаление и запуск не поддерживаются. Тип данных проверяется на сервере и агенте; проверка сигнатуры формата не заменяет антивирус. Файлы автоматически не открываются. Обозреватель показывает до 200 записей в папке, без рекурсии; символические ссылки, специальные файлы и скрытые имена пропускаются. Если подтверждение записи потеряно, обновите каталог, прежде чем повторять загрузку; при ошибке записи возможен неполный новый файл. Отдельная локальная утилита `snapshot` остаётся доступной для офлайн-аудита, но панель её результат больше не импортирует.
+ 
+-Протокол: REST HTTPS от браузера (только admin, существующие CSRF, JWT и аудит), далее `share_claim` и `share_result` по существующему аутентифицированному WSS. Агент опрашивает временный запрос раз в 3 секунды в отдельной горутине (включая ожидание локального согласия). Это polling поверх WSS, не server push. Запрос живёт до 45 секунд, выдаётся только выбранному агенту, одновременно не более одного запроса на станцию (64 на сервер). После обрыва запрос не переотправляется автоматически. В PostgreSQL остаётся аудит запроса/подтверждения, содержимое файлов не записывается в БД/Redis. Для передачи двоичных файлов используется поле `content` (Base64 в JSON), HTTP-лимит загрузки и лимит принимаемого агентом WSS-сообщения составляют 1 МиБ; размер исходного файла ограничен 512 КиБ. При одновременных запросах буферизация ограничена числом ожидающих запросов. Для нескольких backend-реплик понадобился бы общий брокер; текущий вариант предназначен для одного экземпляра сервера.
++Протокол: REST HTTPS от браузера (только admin, существующие CSRF, JWT и аудит), далее `share_claim` и `share_result` по существующему аутентифицированному WSS. Агент опрашивает временный запрос раз в 3 секунды в отдельной горутине (включая ожидание локального согласия). Это polling поверх WSS, не server push. Запрос живёт до 45 секунд, выдаётся только выбранному агенту, одновременно не более одного запроса на станцию (64 на сервер). После обрыва запрос не переотправляется автоматически. В PostgreSQL остаётся аудит запроса/подтверждения, содержимое файлов не записывается в БД/Redis. Для передачи двоичных файлов используется поле `content` (Base64 в JSON), HTTP-лимит загрузки и лимит принимаемого агентом WSS-сообщения составляют 4 МиБ; размер исходного файла ограничен 2 МиБ. При одновременных запросах буферизация ограничена числом ожидающих запросов и общим объёмом ожидающих загрузок 16 МиБ (без учёта временных буферов декодирования). Для нескольких backend-реплик понадобился бы общий брокер; текущий вариант предназначен для одного экземпляра сервера.
+ 
+ ## Программы
+ 
+@@ -46,3 +46,5 @@ go build -o station-local.exe ./cmd/station-local
+ Раздел проверки пакетов удалён из панели. Установки обновлений в коде не было; криптографическое подписание собственных релизов агента остаётся без изменений.
+ 
+ При отказе пользователя или отсутствии разрешения агент возвращает явную ошибку вместо игнорирования файлового запроса. Для применения этого исправления обновите и сервер, и агент.
++
++При внешнем Nginx для HTTP-загрузки установите `client_max_body_size 4m;` в существующем виртуальном хосте Station. После проверки `nginx -t` перезагрузите конфигурацию. При выборе агента автоматически запрашивается StationShare; другие личные папки по-прежнему доступны только для просмотра.
+diff --git a/server/internal/httpapi/share.go b/server/internal/httpapi/share.go
+index b138516..b8508eb 100644
+--- a/server/internal/httpapi/share.go
++++ b/server/internal/httpapi/share.go
+@@ -31,7 +31,7 @@ func (a API) shareRoutes(m *http.ServeMux) {
+ 			}
+ 			q := share.Request{Requester: c.Subject, Op: op, Folder: input.Folder, Path: input.Path, Name: input.Name, Text: input.Text, Content: input.Content}
+ 			if q.Validate() != nil {
+-				write(w, 400, map[string]string{"error": "Недопустимый путь или файл; поддерживаются TXT, CSV, PDF, PNG и JPEG до 512 КиБ"})
++				write(w, 400, map[string]string{"error": "Недопустимый путь или файл; поддерживаются TXT, CSV, PDF, PNG и JPEG до 2 МиБ"})
+ 				return
+ 			}
+ 			ctx := r.Context()
+diff --git a/server/internal/share/broker.go b/server/internal/share/broker.go
+index a654a12..758117b 100644
+--- a/server/internal/share/broker.go
++++ b/server/internal/share/broker.go
+@@ -43,6 +43,16 @@ func (b *Broker) Submit(ctx context.Context, agent string, q Request) (Result, e
+ 		b.mu.Unlock()
+ 		return Result{}, ErrBusy
+ 	}
++	if q.Op == "upload" {
++		total := len(q.Content) + len(q.Text)
++		for _, existing := range b.requests {
++			total += len(existing.request.Content) + len(existing.request.Text)
++		}
++		if total > MaxPendingUploadBytes {
++			b.mu.Unlock()
++			return Result{}, ErrBusy
++		}
++	}
+ 	b.requests[agent] = p
+ 	b.mu.Unlock()
+ 	defer func() {
+diff --git a/server/internal/share/expanded_test.go b/server/internal/share/expanded_test.go
+index da69bea..2661844 100644
+--- a/server/internal/share/expanded_test.go
++++ b/server/internal/share/expanded_test.go
+@@ -117,3 +117,14 @@ func TestRequestedFolderConsent(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestPendingUploadBudget(t *testing.T) {
++	b := NewBroker()
++	for i := 0; i < MaxPendingUploadBytes/MaxUploadBytes; i++ {
++		b.requests[string(rune('a'+i))] = &pending{request: Request{Op: "upload", Content: make([]byte, MaxUploadBytes)}}
++	}
++	_, err := b.Submit(context.Background(), "other", Request{Op: "upload", Name: "small.txt", Content: []byte("x")})
++	if err != ErrBusy {
++		t.Fatalf("over-budget upload: %v", err)
++	}
++}
+diff --git a/server/internal/share/protocol.go b/server/internal/share/protocol.go
+index a75da52..2f4beb8 100644
+--- a/server/internal/share/protocol.go
++++ b/server/internal/share/protocol.go
+@@ -14,12 +14,13 @@ import (
+ )
+ 
+ const (
+-	MaxEntries        = 200
+-	MaxTextBytes      = 32 << 10 // legacy text field
+-	MaxUploadBytes    = 512 << 10
+-	MaxUploadEnvelope = 1 << 20
+-	MaxPending        = 64
+-	RequestTimeout    = 45 * time.Second
++	MaxEntries            = 200
++	MaxTextBytes          = 32 << 10 // legacy text field
++	MaxUploadBytes        = 2 << 20
++	MaxUploadEnvelope     = 4 << 20
++	MaxPendingUploadBytes = 16 << 20
++	MaxPending            = 64
++	RequestTimeout        = 45 * time.Second
+ )
+ 
+ var (
+diff --git a/server/internal/webui/static/app.js b/server/internal/webui/static/app.js
+index c6f213a..029e030 100644
+--- a/server/internal/webui/static/app.js
++++ b/server/internal/webui/static/app.js
+@@ -149,9 +149,9 @@ views.files=async()=>{
+   const body=E('div',{class:'file-body'}),label=E('div',{class:'file-path','aria-label':'Текущий каталог'}),status=E('p',{class:'file-status muted',role:'status'});
+   const picker=E('input',{type:'file',accept:'.txt,.csv,.pdf,.png,.jpg,.jpeg',multiple:true,hidden:true,'aria-label':'Отправить файлы'});
+   const upload=E('button',{type:'button',class:'primary',hidden:true,on:{click:()=>picker.click()}},'Загрузить');
+-  const area=E('div',{class:'file-area'},body),hint=E('p',{class:'file-hint muted',hidden:true},'Перетащите TXT, CSV, PDF, PNG или JPEG до 512 КиБ');
++  const area=E('div',{class:'file-area'},body),hint=E('p',{class:'file-hint muted',hidden:true},'Перетащите TXT, CSV, PDF, PNG или JPEG до 2 МиБ');
+   let generation=0,copying=false,ready=false,entries=[],truncated=false,uploadAllowed=false,rootName='Разрешённая папка';
+-  function controls(){station.disabled=copying;folder.disabled=copying||!state.agent;upload.hidden=!ready||!uploadAllowed;upload.disabled=copying;picker.disabled=!ready||!uploadAllowed||copying;hint.hidden=!ready||!uploadAllowed;area.classList.toggle('can-drop',ready&&uploadAllowed&&!copying);}
++  function controls(){station.disabled=copying;folder.disabled=copying||!state.agent;upload.hidden=!ready||!uploadAllowed;upload.disabled=copying;picker.disabled=!ready||!uploadAllowed||copying;hint.hidden=!ready;hint.textContent=uploadAllowed?'Перетащите TXT, CSV, PDF, PNG или JPEG до 2 МиБ прямо в список файлов':'Папка доступна только для просмотра. Для отправки файлов выберите StationShare.';area.classList.toggle('can-drop',ready&&uploadAllowed&&!copying);}
+   function dest(){return (agents.find(a=>a.id===state.agent)?.hostname||'Станция')+' / '+rootName+(state.path?'/'+state.path:'');}
+   function navigateFolder(path){if(copying||!active())return;state.path=path;return refresh();}
+   function pathLabel(){
+@@ -184,13 +184,15 @@ views.files=async()=>{
+   station.value=state.agent||'';
+   if(!folders.some(([id])=>id===state.folder))state.folder='';
+   folder.value=state.folder||'';
+-  station.addEventListener('change',()=>{if(copying)return;state.agent=station.value;state.folder='';folder.value='';state.path='';rootName='Разрешённая папка';refresh()});
++  station.addEventListener('change',()=>{if(copying)return;state.agent=station.value;state.folder=state.agent?'StationShare':'';folder.value=state.folder;state.path='';rootName='Разрешённая папка';refresh()});
+   folder.addEventListener('change',()=>{if(copying)return;state.folder=folder.value;state.path='';rootName='Разрешённая папка';refresh()});
+   async function copyFiles(files){
+-    if(!active()||!ready||!uploadAllowed||copying||!files.length)return;
++    if(!active()||copying||!files.length)return;
++    if(!ready)throw Error('Сначала дождитесь загрузки каталога и подтвердите доступ на станции');
++    if(!uploadAllowed)throw Error('Эта папка доступна только для просмотра. Выберите StationShare для отправки файлов.');
+     if(files.length>5)throw Error('Не более пяти файлов за операцию');
+     const id=state.agent,scope=state.folder,path=state.path||'',destination=dest(),prepared=[];
+-    for(const file of files){if(!maintenanceData.validUpload(file.name,file.size))throw Error('Разрешены TXT, CSV, PDF, PNG и JPEG до 512 КиБ: '+file.name);prepared.push(file);}
++    for(const file of files){if(!maintenanceData.validUpload(file.name,file.size))throw Error('Разрешены TXT, CSV, PDF, PNG и JPEG до 2 МиБ: '+file.name);prepared.push(file);}
+     if(!active()||!ready||!uploadAllowed||copying||state.agent!==id||state.folder!==scope||(state.path||'')!==path)return;
+     if(!confirm('Отправить '+prepared.length+' файл(ов) в '+destination+'? Существующие файлы не будут заменены.'))return;
+     copying=true;controls();let done=0;
+diff --git a/server/internal/webui/static/maintenance-data.js b/server/internal/webui/static/maintenance-data.js
+index 5078934..3b246c3 100644
+--- a/server/internal/webui/static/maintenance-data.js
++++ b/server/internal/webui/static/maintenance-data.js
+@@ -1,7 +1,7 @@
+ 'use strict';
+ // Metadata from a single live directory, never a recursive snapshot.
+ const maintenanceData = (() => {
+-  const maxBytes=512*1024;
++  const maxBytes=2*1024*1024;
+   const encoder=new TextEncoder();
+   function validDropName(name) {
+     if(typeof name!=='string'||!name.length||encoder.encode(name).length>120||/^[.]|[. ]$|[\\/:*?"<>|\p{Cc}\p{Cf}]/u.test(name))return false;
+diff --git a/server/scripts/maintenance-data.test.cjs b/server/scripts/maintenance-data.test.cjs
+index 67a7361..7a82dde 100644
+--- a/server/scripts/maintenance-data.test.cjs
++++ b/server/scripts/maintenance-data.test.cjs
+@@ -10,5 +10,5 @@ assert.equal(d.filterEntries(entries,'missing','name').length,0);
+ for(const name of ['../test','/etc/passwd','C:/Users','Documents\\test','a/b','.env','CON .txt','NUL.txt','COM1.exe','file.','']){assert.throws(()=>d.liveEntries([{...file,name}]));assert.equal(d.validDropName(name),false,name);}
+ assert.throws(()=>d.liveEntries([file,file]));assert.throws(()=>d.liveEntries([{...file,size:-1}]));
+ assert.deepEqual(d.filterAgents([{id:'a'},{id:'b'}],['b']),[{id:'b'}]);assert.deepEqual(d.filterAgents([{id:'a'}],null),[{id:'a'}]);assert.throws(()=>d.filterAgents([],{}));
+-assert.equal(d.validUpload('report.txt',524288),true);assert.equal(d.validUpload('report.txt',524289),false);for(const ext of ['csv','pdf','png','jpg','jpeg'])assert.equal(d.validUpload('report.'+ext,524288),true);for(const ext of ['exe','msi','ps1','lnk','zip','html','svg'])assert.equal(d.validUpload('report.'+ext,2),false);assert.equal(d.validText('Тест\n'),true);assert.equal(d.validText('abc\0'),false);assert.equal(d.validText('a'.repeat(524289)),false);
++assert.equal(d.validUpload('report.txt',2097152),true);assert.equal(d.validUpload('report.txt',2097153),false);for(const ext of ['csv','pdf','png','jpg','jpeg'])assert.equal(d.validUpload('report.'+ext,2097152),true);for(const ext of ['exe','msi','ps1','lnk','zip','html','svg'])assert.equal(d.validUpload('report.'+ext,2),false);assert.equal(d.validText('Тест\n'),true);assert.equal(d.validText('abc\0'),false);assert.equal(d.validText('a'.repeat(2097153)),false);
+ console.log('Live shared directory UI data tests passed');

@@ -62,7 +62,7 @@ func (l *Local) resolve(path string) (string, error) {
 }
 func (l *Local) Execute(q Request) Result {
 	r := Result{ID: q.ID}
-	if q.Validate() != nil || q.ID == "" {
+	if q.Drive != "" || q.Validate() != nil || q.ID == "" {
 		r.Error = "invalid"
 		return r
 	}
